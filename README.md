@@ -84,20 +84,13 @@ The script first looks for MSYS2 UCRT64 at `C:\msys64\ucrt64\bin\` (or the locat
 
 The generated executable is placed in the project root directory, while temporary build files are stored in the system's temporary directory. Git ignores the executable and build caches.
 
-## Validation
-
-Run the Windows x64 build and its checks from PowerShell.
+Run the automated Windows checks from PowerShell after building.
 
 ```powershell
-.\source\build.ps1 -BuildDirectory .\.build\msvc
 .\validation\run-tests.ps1
 ```
 
-The validation script writes one JSON report per test group plus `summary.json` in a fresh `.build\validation-*` directory. It exercises the copy state machine, native Edit copy and paste, the strict helper, pause and resume, settings, the tray menu, and the native popup dialog. It also tests report write failures and the MSVC environment on successful builds, directory creation failures, and compiler failures.
-
-Clipboard writes are permitted only after the fixture connects to a separate, noninteractive window station and verifies that its clipboard is empty. Windows may deny that setup, in which case the integration cases are marked skipped. The registry test uses a temporary key unrelated to automatic startup. The suite drives hidden controls, uses synthetic shell and power events, and tests the real keyboard hook's installation and recovery without injecting keyboard input. A real Explorer restart, sleep cycle, and interactive multi-monitor session require separate desktop testing.
-
-The older release reports and the v1.2.5 keyboard listener investigation remain in `validation/`.
+The runner writes JSON reports under `.build/validation-*`. Clipboard tests run in a separate noninteractive window station and are marked skipped when Windows denies isolation.
 
 ## Implementation References
 
