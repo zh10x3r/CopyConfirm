@@ -4,7 +4,8 @@ namespace copyconfirm {
 enum class Language { Chinese, English };
 
 struct Labels {
-    const wchar_t* copied;
+    const wchar_t* clipboardUpdated;
+    const wchar_t* clipboardReadable;
     const wchar_t* pause;
     const wchar_t* resume;
     const wchar_t* autoStart;
@@ -13,25 +14,37 @@ struct Labels {
     const wchar_t* pausedTooltip;
     const wchar_t* startupError;
     const wchar_t* autoStartError;
+    const wchar_t* languageSaveError;
+    const wchar_t* strictMode;
+    const wchar_t* strictExplanation;
+    const wchar_t* modeSaveError;
     const wchar_t* startupNotice;
     const wchar_t* fontFamily;
     float fontSize;
 };
 
 inline constexpr Labels ChineseLabels{
-    L"已复制到剪贴板", L"暂停提示", L"恢复提示", L"开机自启动", L"退出",
+    L"剪贴板已更新", L"剪贴板内容可读", L"暂停提示", L"恢复提示", L"开机自启动", L"退出",
     L"复制确认 · 正在运行", L"复制确认 · 未运行",
     L"无法启动复制确认。请关闭已有实例后重试。",
     L"无法更改开机自启动设置。",
+    L"无法保存语言选择。请检查程序所在文件夹的写入权限。",
+    L"严格验证剪贴板…",
+    L"严格模式可能短暂占用剪贴板，且只验证所检查格式的内容能否读取。要启用吗？",
+    L"无法保存剪贴板验证模式。请检查程序所在文件夹的写入权限。",
     L"软件已经开始运行",
     L"Microsoft YaHei UI", 12.0f
 };
 
 inline constexpr Labels EnglishLabels{
-    L"Copied to clipboard", L"Pause notifications", L"Resume notifications", L"Start with Windows", L"Exit",
+    L"Clipboard updated", L"Clipboard readable", L"Pause notifications", L"Resume notifications", L"Start with Windows", L"Exit",
     L"CopyConfirm · Running", L"CopyConfirm · Not running",
     L"Unable to start CopyConfirm. Close any existing instance and try again.",
     L"Unable to change the Start with Windows setting.",
+    L"Unable to save the language. Check that the app folder is writable.",
+    L"Strict Clipboard Check…",
+    L"Strict mode may briefly occupy the clipboard. It checks only whether the data in the inspected format is readable. Enable strict mode?",
+    L"Unable to save clipboard mode. Check that the app folder is writable.",
     L"CopyConfirm is now running",
     L"Segoe UI", 13.0f
 };

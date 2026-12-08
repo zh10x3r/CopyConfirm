@@ -3,9 +3,9 @@
 namespace {
 struct TestCase { std::string name; bool passed; DWORD detail; bool skipped{}; };
 
-void WriteReport(const wchar_t* path, const std::vector<TestCase>& cases,
-                 bool isolated, DWORD stationError = 0, bool originalSequenceUnchanged = true,
-                 const char* scope = nullptr) {
+int FinishTests(const wchar_t* path, const std::vector<TestCase>& cases,
+                bool isolated, DWORD stationError = 0, bool originalSequenceUnchanged = true,
+                const char* scope = nullptr) {
     unsigned failures{}, skipped{};
     std::string json = "{\n  \"clipboard_scope\": \"" + std::string(scope ? scope : (isolated ?
         "isolated_noninteractive_window_station" : "no_clipboard_writes")) +
@@ -25,8 +25,14 @@ void WriteReport(const wchar_t* path, const std::vector<TestCase>& cases,
         ",\n  \"failed\": " + std::to_string(failures) +
         ",\n  \"skipped\": " + std::to_string(skipped) + "\n}\n";
     Handle output(CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
-    if (output) { DWORD written{}; WriteFile(output.Get(), json.data(), static_cast<DWORD>(json.size()), &written, nullptr); }
+    const DWORD size = static_cast<DWORD>(json.size());
+    DWORD written{};
+    if (!output || !WriteFile(output.Get(), json.data(), size, &written, nullptr) ||
+        written != size || !FlushFileBuffers(output.Get())) return 2;
+    return failures ? 1 : 0;
 }
+
+#include "copygate_selftest.inc"
 
 bool SetTestText(HWND owner, const wchar_t* text) {
     if (!OpenClipboard(owner)) return false;
@@ -44,8 +50,14 @@ bool SetTestText(HWND owner, const wchar_t* text) {
 }
 
 bool delayedRenderAllowed = true;
+unsigned delayedRenderRequests{}, clipboardUpdates{};
 LRESULT CALLBACK TestSourceProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_CLIPBOARDUPDATE) {
+        ++clipboardUpdates;
+        return 0;
+    }
     if (message == WM_RENDERFORMAT && wParam == CF_UNICODETEXT) {
+        ++delayedRenderRequests;
         if (delayedRenderAllowed) {
             constexpr wchar_t text[] = L"CopyConfirm delayed rendering test";
             HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, sizeof(text));
@@ -60,24 +72,42 @@ LRESULT CALLBACK TestSourceProc(HWND window, UINT message, WPARAM wParam, LPARAM
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-ProbeResult ProbeWithMessagePump(const ProbeTask& task, DWORD timeout = ProbeTimeoutMs,
+void PumpTestMessages() {
+    MSG message{};
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+}
+
+ProbeResult ProbeWithMessagePump(ProbeTask task, DWORD timeout = static_cast<DWORD>(CopyGate::ProbeBudgetMs),
                                 DWORD testDelay = 0, bool cancel = false) {
     latestAttempt.store(task.copy.id);
     const std::wstring desktop = CurrentDesktopPath();
+    const ULONGLONG started = GetTickCount64();
+    task.queuedAt = started;
+    task.deadline = started + CopyGate::DeadlineMs;
+    Handle stop(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!stop) return {task.Key(), ProbeStatus::StartFailed, 0, 0, GetLastError()};
     std::atomic<bool> finished{false};
     ProbeResult result;
-    std::thread worker([&] { result = RunProbe(task, desktop, timeout, testDelay); finished.store(true); });
-    const ULONGLONG started = GetTickCount64();
+    std::thread worker([&] { result = RunProbe(task, desktop, stop.Get(), timeout, testDelay); finished.store(true); });
     while (!finished.load()) {
-        MSG message{};
-        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&message); DispatchMessageW(&message);
-        }
-        if (cancel && GetTickCount64() - started >= 100) latestAttempt.fetch_add(1);
+        PumpTestMessages();
+        if (cancel && GetTickCount64() - started >= 100) SetEvent(stop.Get());
         Sleep(3);
     }
     worker.join();
     return result;
+}
+
+bool IsHiddenTestStation(HWINSTA station) {
+    const auto name = ObjectName(station);
+    USEROBJECTFLAGS flags{};
+    DWORD bytes{};
+    return !name.empty() && _wcsicmp(name.c_str(), L"WinSta0") != 0 &&
+        GetUserObjectInformationW(station, UOI_FLAGS, &flags, sizeof(flags), &bytes) &&
+        !(flags.dwFlags & WSF_VISIBLE);
 }
 
 int RunSelfTests(const wchar_t* reportPath) {
@@ -119,84 +149,7 @@ int RunSelfTests(const wchar_t* reportPath) {
             !ParsePopupDuration(L"0.4") && !ParsePopupDuration(L"5.1") && !ParsePopupDuration(L"1.25") &&
             !ParsePopupDuration(L"."));
     }
-    const CopyEvent copy{1, 1000, 10, 42, 1};
-    const Snapshot updated{11, 42, 42, true};
-    const ProbeResult success{1, ProbeStatus::Ok, 11, 42, CF_UNICODETEXT, 0};
-    auto ready = [&](CopyGate& gate) {
-        gate.Begin(copy); gate.Observe(1001, updated); return gate.Observe(1066, updated);
-    };
-    {
-        CopyGate gate;
-        check("clipboard_change_without_ctrl_c_is_silent", !gate.Observe(1100, updated));
-        gate.Begin(copy);
-        check("ctrl_c_with_unchanged_clipboard_is_silent", !gate.Observe(1200, {10, 42, 42, true}));
-        gate.Observe(1201, updated);
-        check("new_content_waits_for_clipboard_settle", !gate.Observe(1230, updated));
-        auto task = gate.Observe(1266, updated);
-        check("fresh_matching_owner_starts_verification", task.has_value());
-        check("readable_matching_data_confirms_success", gate.Complete(1270, success, updated));
-        check("one_confirmation_per_key_press", !gate.Complete(1271, success, updated));
-    }
-    {
-        CopyGate gate; gate.Begin(copy);
-        gate.Observe(1001, {11, 43, 42, true});
-        check("background_application_update_is_silent", !gate.Observe(1200, {11, 43, 42, true}));
-        check("same_old_data_does_not_confirm_a_failed_copy", !gate.Complete(1250, {1, ProbeStatus::Ok, 10, 42}, {10, 42, 42, true}));
-    }
-    {
-        CopyGate gate; ready(gate);
-        check("overwritten_clipboard_rejects_old_confirmation", !gate.Complete(1070, success, {12, 43, 42, true}));
-    }
-    {
-        CopyGate gate; ready(gate);
-        check("switching_applications_cancels_pending_copy", !gate.Complete(1070, success, {11, 42, 43, true}) && !gate.Pending());
-    }
-    {
-        CopyGate gate; gate.Begin(copy);
-        check("closed_source_window_cancels_pending_copy", !gate.Observe(1100, {11, 42, 42, false}) && !gate.Pending());
-        gate.Begin(copy);
-        check("late_updates_do_not_confirm_old_shortcuts", !gate.Observe(2801, updated) && !gate.Pending());
-        gate.Begin({1, 1000, 0, 42, 1});
-        check("missing_clipboard_access_never_reports_success", !gate.Pending());
-    }
-    {
-        CopyGate gate; ready(gate);
-        check("empty_clipboard_never_confirms", !gate.Complete(1070, {1, ProbeStatus::NoData, 11, 42}, updated));
-        check("unsupported_format_is_not_retried_in_a_loop", !gate.Observe(1300, updated));
-        gate.Begin(copy); ready(gate);
-        check("renderer_timeout_never_confirms", !gate.Complete(1070, {1, ProbeStatus::Timeout, 11, 42}, updated) && !gate.Pending());
-    }
-    {
-        CopyGate gate; ready(gate);
-        gate.Begin({2, 1100, 11, 42, 1});
-        check("rapid_new_copy_rejects_previous_probe", !gate.Complete(1110, success, updated) && gate.Pending());
-        gate.Observe(1110, {12, 42, 42, true});
-        auto task = gate.Observe(1175, {12, 42, 42, true});
-        check("latest_rapid_copy_can_still_confirm", task && gate.Complete(1180,
-            {2, ProbeStatus::Ok, 12, 42}, {12, 42, 42, true}));
-    }
-    {
-        KeyChord keys;
-        check("plain_c_does_not_trigger", !keys.Feed(true, true, false, false, false, false, false, true));
-        keys.Feed(true, false, false, false, false, false, false, true);
-        check("ctrl_c_is_detected", keys.Feed(true, true, true, false, false, false, false, true));
-        check("holding_c_does_not_repeat", !keys.Feed(true, true, true, false, false, false, false, true));
-        keys.Feed(true, false, true, false, false, false, false, true);
-        check("ctrl_shift_c_does_not_trigger", !keys.Feed(true, true, true, true, false, false, false, true));
-        keys.Feed(true, false, true, false, false, false, false, true);
-        check("ctrl_alt_c_does_not_trigger", !keys.Feed(true, true, true, false, true, false, false, true));
-        keys.Feed(true, false, true, false, false, false, false, true);
-        check("ctrl_win_c_does_not_trigger", !keys.Feed(true, true, true, false, false, true, false, true));
-        keys.Feed(true, false, true, false, false, false, false, true);
-        check("synthetic_key_injection_does_not_trigger", !keys.Feed(true, true, true, false, false, false, true, true));
-        check("paused_monitor_does_not_trigger", !keys.Feed(true, true, true, false, false, false, false, false));
-        keys.Synchronize(false);
-        check("missed_key_up_recovers_after_state_sync", keys.Feed(true, true, true, false, false, false, false, true));
-        keys.Synchronize(true);
-        check("hook_refresh_does_not_repeat_held_c", !keys.Feed(true, true, true, false, false, false, false, true));
-        keys.Feed(true, false, true, false, false, false, false, true);
-        check("copy_after_refreshed_key_release_is_detected", keys.Feed(true, true, true, false, false, false, false, true));
-    }
+    CheckCopyGate(tests);
 
     // Exercise native format handles without changing any clipboard.
     {
@@ -234,50 +187,52 @@ int RunSelfTests(const wchar_t* reportPath) {
             GetTickCount64() - start < 1500, probe.error);
         probe = ProbeWithMessagePump(task, 1000, 4000, true);
         check("helper_cancellation_is_prompt_without_clipboard_writes", probe.status == ProbeStatus::Canceled, probe.error);
+        const Tick now = GetTickCount64();
+        const ProbeTask queued{task.copy, task.candidateSequence, now - CopyGate::QueueBudgetMs,
+            now + CopyGate::DeadlineMs};
+        Handle stop(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        probe = RunProbe(queued, CurrentDesktopPath(), stop.Get());
+        check("expired_queue_request_never_starts_a_helper", stop && probe.status == ProbeStatus::QueueExpired);
     }
 
     HWINSTA originalStation = GetProcessWindowStation();
     HDESK originalDesktop = GetThreadDesktop(GetCurrentThreadId());
     const DWORD originalSequence = GetClipboardSequenceNumber();
-    // Naming a station requires an administrator token. Ask Windows for the
-    // caller's noninteractive station; verify it is invisible and empty before
-    // writing synthetic test data. WinSta0 is never used for write tests.
-    HWINSTA testStation = CreateWindowStationW(nullptr, 0, WINSTA_ALL_ACCESS, nullptr);
-    DWORD stationError = testStation ? ERROR_SUCCESS : GetLastError();
+    const auto testName = L"CopyConfirm.Test." + std::to_wstring(GetCurrentProcessId()) +
+        L"." + std::to_wstring(GetTickCount64());
+    Handle testLock(CreateMutexW(nullptr, TRUE, L"Local\\CopyConfirm.IsolatedClipboardTest.1"));
+    const bool exclusive = testLock && GetLastError() != ERROR_ALREADY_EXISTS;
+    DWORD stationError = exclusive ? ERROR_SUCCESS : ERROR_BUSY;
+    // Prefer a new station. An unprivileged process can request the logon
+    // session's station instead, provided it is separate, hidden and empty.
+    HWINSTA testStation{};
+    if (exclusive) {
+        testStation = CreateWindowStationW(testName.c_str(), CWF_CREATE_ONLY, WINSTA_ALL_ACCESS, nullptr);
+        if (!testStation) testStation = CreateWindowStationW(nullptr, 0, WINSTA_ALL_ACCESS, nullptr);
+        if (!testStation) stationError = GetLastError();
+    }
     bool isolated = false;
-    bool usingEmptyToolStation = false;
     HDESK testDesktop{};
-    if (testStation && ObjectName(testStation) != ObjectName(originalStation) && SetProcessWindowStation(testStation)) {
-        testDesktop = CreateDesktopW(L"TestDesktop", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
-        isolated = testDesktop && SetThreadDesktop(testDesktop);
-        if (!isolated) stationError = GetLastError();
-        if (isolated) {
-            USEROBJECTFLAGS candidateFlags{}; DWORD flagBytes{};
-            isolated = GetUserObjectInformationW(testStation, UOI_FLAGS, &candidateFlags,
-                sizeof(candidateFlags), &flagBytes) && !(candidateFlags.dwFlags & WSF_VISIBLE) &&
-                CountClipboardFormats() == 0;
-            if (!isolated) stationError = ERROR_BUSY;
-        }
-    } else if (testStation) stationError = GetLastError();
-    // The execution host itself may already have an empty, noninteractive
-    // station. That clipboard is also separate from WinSta0 (the user's
-    // visible desktop). Reuse it only after proving it is invisible and empty.
-    if (!isolated && !testStation) {
-        USEROBJECTFLAGS originalFlags{}; DWORD flagBytes{};
-        if (GetUserObjectInformationW(originalStation, UOI_FLAGS, &originalFlags,
-            sizeof(originalFlags), &flagBytes) && !(originalFlags.dwFlags & WSF_VISIBLE) &&
-            ObjectName(originalStation) != L"WinSta0" && CountClipboardFormats() == 0) {
-            usingEmptyToolStation = true;
-            isolated = true;
-            stationError = 0;
+    if (testStation) {
+        if (!IsHiddenTestStation(testStation) || ObjectName(testStation) == ObjectName(originalStation)) {
+            stationError = ERROR_ACCESS_DENIED;
+        } else if (!SetProcessWindowStation(testStation)) {
+            stationError = GetLastError();
+        } else {
+            testDesktop = CreateDesktopW(testName.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+            isolated = testDesktop && SetThreadDesktop(testDesktop);
+            if (!isolated) stationError = GetLastError();
+            else if (CountClipboardFormats() != 0) {
+                isolated = false;
+                stationError = ERROR_BUSY;
+            }
         }
     }
     if (isolated) check("clipboard_tests_are_isolated_from_visible_desktop", true);
     else tests.push_back({"isolated_clipboard_integration_tests_unavailable", false, stationError, true});
     if (isolated) {
         USEROBJECTFLAGS flags{}; DWORD flagBytes{};
-        const bool gotFlags = GetUserObjectInformationW(usingEmptyToolStation ? originalStation : testStation,
-            UOI_FLAGS, &flags, sizeof(flags), &flagBytes) != FALSE;
+        const bool gotFlags = GetUserObjectInformationW(testStation, UOI_FLAGS, &flags, sizeof(flags), &flagBytes) != FALSE;
         check("test_desktop_is_not_visible", gotFlags && !(flags.dwFlags & WSF_VISIBLE));
         WNDCLASSW windowClass{};
         windowClass.hInstance = appInstance;
@@ -300,13 +255,59 @@ int RunSelfTests(const wchar_t* reportPath) {
                 reinterpret_cast<std::uintptr_t>(owner)}, GetClipboardSequenceNumber()};
         };
         if (owner && edit && paste) {
+            const bool listener = AddClipboardFormatListener(owner) != FALSE;
+            check("isolated_native_clipboard_listener_registered", listener, listener ? 0UL : GetLastError());
+            // Direct WM_CHAR commands exercise the native EDIT Ctrl+C / Ctrl+V
+            // behavior without delivering any input to the visible desktop.
+            struct EditMetadata : WinClipboardMetadata {
+                WindowIdentity source;
+                WindowIdentity Foreground() const { return source; }
+            };
+            EditMetadata metadata;
+            metadata.source = IdentifyWindow(owner);
+            CopyGate nativeGate;
+            auto copyAndPaste = [&](std::uint64_t id, const wchar_t* text) {
+                SetWindowTextW(edit, text);
+                SetWindowTextW(paste, L"");
+                SendMessageW(edit, EM_SETSEL, 0, -1);
+                const auto baseline = GetClipboardSequenceNumber();
+                const Tick now = GetTickCount64();
+                nativeGate.Begin({id, now, baseline, sourcePid, reinterpret_cast<std::uintptr_t>(owner)},
+                    ConfirmationMode::Metadata);
+                const auto initial = nativeGate.Observe(now, ReadMetadataSnapshot(metadata));
+                SendMessageW(edit, WM_CHAR, 3, 1);
+                SendMessageW(paste, WM_CHAR, 22, 1);
+                wchar_t received[160]{};
+                GetWindowTextW(paste, received, _countof(received));
+                const auto updated = ReadMetadataSnapshot(metadata);
+                const auto step = nativeGate.Observe(GetTickCount64(), updated);
+                const bool confirmed = step.confirmation &&
+                    nativeGate.Confirm(GetTickCount64(), *step.confirmation, id, ReadMetadataSnapshot(metadata));
+                return !initial.confirmation && !initial.probe && !step.probe && confirmed && wcscmp(received, text) == 0;
+            };
+            const unsigned updatesBefore = clipboardUpdates;
             check("test_clipboard_seeded_inside_isolated_station", SetTestText(owner, L"isolated seed"));
+            check("native_edit_shortcut_copy_and_immediate_paste_use_only_metadata",
+                copyAndPaste(10, L"CopyConfirm native edit copy 测试"));
+            const auto firstNativeSequence = GetClipboardSequenceNumber();
+            const bool nextCopy = copyAndPaste(11, L"second native copy");
+            const auto secondNativeSequence = GetClipboardSequenceNumber();
+            const bool lastCopy = copyAndPaste(12, L"third native copy");
+            check("successive_native_edit_shortcuts_confirm_in_sequence_and_paste_latest",
+                nextCopy && lastCopy && firstNativeSequence != secondNativeSequence &&
+                secondNativeSequence != GetClipboardSequenceNumber());
+            PumpTestMessages();
+            check("native_wm_clipboardupdate_is_delivered", listener && clipboardUpdates > updatesBefore);
+
             DWORD baseline = GetClipboardSequenceNumber();
+            SetWindowTextW(edit, L"CopyConfirm native edit copy 测试");
             SendMessageW(edit, EM_SETSEL, 0, -1);
             SendMessageW(edit, WM_COPY, 0, 0);
             auto task = makeTask(baseline);
             auto probe = ProbeWithMessagePump(task);
-            check("actual_edit_copy_is_retrievable_from_helper", probe.status == ProbeStatus::Ok, probe.error);
+            check("actual_edit_copy_is_retrievable_from_helper", probe.status == ProbeStatus::Ok &&
+                probe.key == task.Key() && probe.readSequence == GetClipboardSequenceNumber(), probe.error);
+            SetWindowTextW(paste, L"");
             SendMessageW(paste, WM_PASTE, 0, 0);
             wchar_t pasted[160]{};
             GetWindowTextW(paste, pasted, 160);
@@ -316,7 +317,17 @@ int RunSelfTests(const wchar_t* reportPath) {
             SendMessageW(edit, WM_COPY, 0, 0);
             probe = ProbeWithMessagePump(makeTask(firstSequence));
             check("copying_identical_text_again_still_confirms", probe.status == ProbeStatus::Ok &&
-                probe.sequence != firstSequence, probe.error);
+                probe.readSequence != firstSequence, probe.error);
+            task = makeTask(firstSequence);
+            const bool held = OpenClipboard(owner) != FALSE;
+            if (held) {
+                probe = ProbeWithMessagePump(task);
+                CloseClipboard();
+            }
+            check("native_clipboard_reports_busy_while_another_thread_holds_it",
+                held && probe.status == ProbeStatus::Busy, probe.error);
+            probe = ProbeWithMessagePump(task);
+            check("native_read_recovers_after_clipboard_is_released", probe.status == ProbeStatus::Ok, probe.error);
             baseline = GetClipboardSequenceNumber();
             SetTestText(owner, L"wrong-owner-test");
             task = makeTask(baseline); task.copy.sourcePid = sourcePid + 1;
@@ -330,9 +341,31 @@ int RunSelfTests(const wchar_t* reportPath) {
 
             baseline = GetClipboardSequenceNumber();
             delayedRenderAllowed = true;
+            const unsigned rendersBefore = delayedRenderRequests;
             OpenClipboard(owner); EmptyClipboard(); SetClipboardData(CF_UNICODETEXT, nullptr); CloseClipboard();
-            probe = ProbeWithMessagePump(makeTask(baseline));
-            check("delayed_text_is_rendered_before_confirmation", probe.status == ProbeStatus::Ok, probe.error);
+            task = makeTask(baseline);
+            nativeGate.Begin(task.copy, ConfirmationMode::Metadata);
+            const auto metadataStep = nativeGate.Observe(GetTickCount64(), ReadMetadataSnapshot(metadata));
+            if (metadataStep.confirmation)
+                nativeGate.Confirm(GetTickCount64(), *metadataStep.confirmation, task.copy.id, ReadMetadataSnapshot(metadata));
+            check("metadata_mode_does_not_request_native_delayed_rendering",
+                !metadataStep.probe && delayedRenderRequests == rendersBefore);
+            nativeGate.Begin(task.copy, ConfirmationMode::Strict);
+            const auto strictRequest = nativeGate.Observe(GetTickCount64(), ReadMetadataSnapshot(metadata)).probe;
+            probe = ProbeWithMessagePump(task);
+            check("delayed_text_is_rendered_before_confirmation", probe.status == ProbeStatus::Ok &&
+                delayedRenderRequests > rendersBefore && probe.key == task.Key() &&
+                probe.readSequence == GetClipboardSequenceNumber(),
+                probe.error ? probe.error : static_cast<DWORD>(probe.readSequence != task.candidateSequence));
+            if (strictRequest) {
+                const auto step = nativeGate.Complete(GetTickCount64(), probe, ReadMetadataSnapshot(metadata));
+                check("strict_gate_accepts_delayed_read_only_for_its_post_render_sequence", step.confirmation &&
+                    nativeGate.Confirm(GetTickCount64(), *step.confirmation, task.copy.id, ReadMetadataSnapshot(metadata)));
+            } else {
+                tests.push_back({"strict_gate_requires_new_sequence_before_delayed_read",
+                    false, task.candidateSequence == baseline ? 0UL : ERROR_INVALID_DATA,
+                    task.candidateSequence == baseline});
+            }
 
             baseline = GetClipboardSequenceNumber();
             delayedRenderAllowed = false;
@@ -383,6 +416,7 @@ int RunSelfTests(const wchar_t* reportPath) {
         }
         if (paste) DestroyWindow(paste);
         if (edit) DestroyWindow(edit);
+        if (owner) RemoveClipboardFormatListener(owner);
         if (owner) DestroyWindow(owner);
         UnregisterClassW(windowClass.lpszClassName, appInstance);
     }
@@ -390,8 +424,10 @@ int RunSelfTests(const wchar_t* reportPath) {
     SetThreadDesktop(originalDesktop);
     if (testDesktop) CloseDesktop(testDesktop);
     if (testStation) CloseWindowStation(testStation);
-    WriteReport(reportPath, tests, isolated, stationError, originalSequence == GetClipboardSequenceNumber());
-    return std::any_of(tests.begin(), tests.end(), [](const auto& test) { return !test.passed && !test.skipped; }) ? 1 : 0;
+    if (exclusive) ReleaseMutex(testLock.Get());
+    const bool unchanged = originalSequence == GetClipboardSequenceNumber();
+    if (isolated) check("original_clipboard_sequence_unchanged", unchanged);
+    return FinishTests(reportPath, tests, isolated, stationError, unchanged);
 }
 
 int RunReadOnlyProbeTest(const wchar_t* reportPath) {
@@ -399,7 +435,9 @@ int RunReadOnlyProbeTest(const wchar_t* reportPath) {
     const DWORD sequence = GetClipboardSequenceNumber();
     HWND owner = GetClipboardOwner();
     const DWORD pid = WindowPid(owner);
-    if (!sequence || !owner || !pid || CountClipboardFormats() <= 0) {
+    if (!IsHiddenTestStation(GetProcessWindowStation())) {
+        tests.push_back({"probe_requires_an_isolated_noninteractive_station", false, 0, true});
+    } else if (!sequence || !owner || !pid || CountClipboardFormats() <= 0) {
         tests.push_back({"current_clipboard_has_no_owned_data_to_verify", false, 0, true});
     } else {
         const ProbeTask task{CopyEvent{1, GetTickCount64(), sequence - 1, pid,
@@ -408,8 +446,8 @@ int RunReadOnlyProbeTest(const wchar_t* reportPath) {
         tests.push_back({"current_clipboard_retrieved_in_read_only_helper", result.status == ProbeStatus::Ok,
             result.error ? result.error : static_cast<DWORD>(result.status), false});
     }
-    WriteReport(reportPath, tests, false, 0, sequence == GetClipboardSequenceNumber(), "read_only_current_clipboard");
-    return std::any_of(tests.begin(), tests.end(), [](const auto& test) { return !test.passed && !test.skipped; }) ? 1 : 0;
+    return FinishTests(reportPath, tests, false, 0, sequence == GetClipboardSequenceNumber(),
+        "read_only_noninteractive_clipboard");
 }
 
 int RunLanguageTests(const wchar_t* reportPath) {
@@ -524,8 +562,7 @@ int RunLanguageTests(const wchar_t* reportPath) {
         PeekMessageW(&quit, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE);
         if (GetFileAttributesW(configPath.c_str()) != INVALID_FILE_ATTRIBUTES) DeleteFileW(configPath.c_str());
     }
-    WriteReport(reportPath, tests, false);
-    return std::any_of(tests.begin(), tests.end(), [](const auto& test) { return !test.passed; }) ? 1 : 0;
+    return FinishTests(reportPath, tests, false);
 }
 
 int RunStartupTests(const wchar_t* reportPath) {
@@ -543,7 +580,8 @@ int RunStartupTests(const wchar_t* reportPath) {
     const LSTATUS created = RegCreateKeyExW(HKEY_CURRENT_USER, keyPath.c_str(), 0, nullptr,
         REG_OPTION_VOLATILE, KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &fixture, &disposition);
     const bool newFixture = created == ERROR_SUCCESS && disposition == REG_CREATED_NEW_KEY;
-    check("unique_non_startup_test_registry_key_created", newFixture, static_cast<DWORD>(created));
+    tests.push_back({"unique_non_startup_test_registry_key_created", newFixture,
+        static_cast<DWORD>(created), created == ERROR_ACCESS_DENIED});
     if (newFixture) {
         const std::wstring executable = L"C:\\复制确认 Test\\CopyConfirm.exe";
         const std::wstring command = L"\"" + executable + L"\"";
@@ -632,8 +670,7 @@ int RunStartupTests(const wchar_t* reportPath) {
     if (fixture) RegCloseKey(fixture);
     if (newFixture) check("temporary_registry_fixture_removed",
         RegDeleteKeyW(HKEY_CURRENT_USER, keyPath.c_str()) == ERROR_SUCCESS);
-    WriteReport(reportPath, tests, false, 0, clipboardSequence == GetClipboardSequenceNumber());
-    return std::any_of(tests.begin(), tests.end(), [](const auto& test) { return !test.passed; }) ? 1 : 0;
+    return FinishTests(reportPath, tests, false, 0, clipboardSequence == GetClipboardSequenceNumber());
 }
 
 int RunSmokeTest(const wchar_t* reportPath) {
@@ -669,8 +706,7 @@ int RunSmokeTest(const wchar_t* reportPath) {
     mainWindow = nullptr;
     UnregisterClassW(windowClass.lpszClassName, appInstance);
     paused.store(false);
-    WriteReport(reportPath, tests, false, 0, initialSequence == GetClipboardSequenceNumber());
-    return std::any_of(tests.begin(), tests.end(), [](const auto& test) { return !test.passed; }) ? 1 : 0;
+    return FinishTests(reportPath, tests, false, 0, initialSequence == GetClipboardSequenceNumber());
 }
 }
 
@@ -750,6 +786,12 @@ int RunKeyboardRecoveryTests(const wchar_t* reportPath) {
         return fixture.active.empty() && !fixture.current;
     };
     {
+        const auto started = GetTickCount64();
+        KeyboardThread keyboard(KeyboardRefreshIntervalMs, RecoveryTestInstall, RecoveryTestRemove, 25, 2500);
+        check("startup_timeout_stops_before_message_queue_exists",
+            !keyboard.Start() && noHooks() && GetTickCount64() - started < 1000);
+    }
+    {
         KeyboardThread keyboard(KeyboardRefreshIntervalMs, RecoveryTestInstall, RecoveryTestRemove);
         const bool started = keyboard.Start();
         check("native_keyboard_listener_starts", started);
@@ -816,8 +858,7 @@ int RunKeyboardRecoveryTests(const wchar_t* reportPath) {
     check("all_native_test_hooks_are_removed", noHooks());
     hookRecoveryFixture = nullptr;
     paused.store(wasPaused);
-    WriteReport(reportPath, tests, false, 0, initialSequence == GetClipboardSequenceNumber(),
+    return FinishTests(reportPath, tests, false, 0, initialSequence == GetClipboardSequenceNumber(),
         "native_hook_recovery_no_clipboard_writes_or_injected_keys");
-    return std::any_of(tests.begin(), tests.end(), [](const auto& test) { return !test.passed; }) ? 1 : 0;
 }
 }

@@ -10,17 +10,23 @@
 #include "resource.h"
 
 namespace copyconfirm {
+struct PopupDialogApi {
+    decltype(&DialogBoxParamW) open = DialogBoxParamW;
+    decltype(&EndDialog) close = EndDialog;
+};
+
 class PopupSettingsDialog {
 public:
     using Preview = std::function<bool(HWND, PopupSettings)>;
 
-    PopupSettingsDialog(Language language, PopupSettings settings, const std::wstring& path, Preview preview)
-        : labels_(PopupText(language)), settings_(settings), path_(path), preview_(std::move(preview)) {}
+    PopupSettingsDialog(Language language, PopupSettings settings, const std::wstring& path, Preview preview,
+                        PopupDialogApi api = {})
+        : labels_(PopupText(language)), settings_(settings), path_(path), preview_(std::move(preview)), api_(api) {}
 
     INT_PTR Show(HINSTANCE instance, HWND owner) {
         const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_UPDOWN_CLASS};
         if (!InitCommonControlsEx(&controls)) return -1;
-        return DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_POPUP_SETTINGS), owner,
+        return api_.open(instance, MAKEINTRESOURCEW(IDD_POPUP_SETTINGS), owner,
             DialogProc, reinterpret_cast<LPARAM>(this));
     }
 
@@ -134,7 +140,7 @@ private:
                 SetDlgItemTextW(dialog, IDC_POPUP_STATUS, labels_.saveError);
             } else {
                 settings_ = *draft;
-                EndDialog(dialog, IDOK);
+                api_.close(dialog, IDOK);
             }
             return TRUE;
         }
@@ -143,7 +149,7 @@ private:
             SetDlgItemTextW(dialog, IDC_POPUP_STATUS, L"");
             return TRUE;
         case IDCANCEL:
-            EndDialog(dialog, IDCANCEL);
+            api_.close(dialog, IDCANCEL);
             return TRUE;
         default:
             return FALSE;
@@ -154,5 +160,6 @@ private:
     PopupSettings settings_;
     const std::wstring& path_;
     Preview preview_;
+    PopupDialogApi api_;
 };
 }

@@ -25,7 +25,9 @@
 #include <new>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "detector.hpp"
 #include "localization.hpp"
@@ -40,17 +42,20 @@ constexpr UINT CopyMessage = WM_APP + 1;
 constexpr UINT ProbeMessage = WM_APP + 2;
 constexpr UINT TrayMessage = WM_APP + 3;
 constexpr UINT RefreshKeyboardMessage = WM_APP + 4;
+constexpr UINT CutMessage = WM_APP + 5;
+constexpr UINT ForegroundMessage = WM_APP + 6;
 constexpr DWORD KeyboardRefreshIntervalMs = 2000;
-constexpr UINT PollTimer = 1;
+constexpr UINT CopyTimer = 1;
 constexpr UINT ToastTimer = 2;
+constexpr UINT TrayRetryTimer = 3;
 constexpr UINT PauseCommand = 101;
 constexpr UINT ExitCommand = 102;
 constexpr UINT AutoStartCommand = 103;
 constexpr UINT PopupSettingsCommand = 104;
+constexpr UINT StrictModeCommand = 105;
 constexpr UINT ChineseCommand = 201;
 constexpr UINT EnglishCommand = 202;
-constexpr DWORD ProbeTimeoutMs = 1250;
-constexpr ULONGLONG ProbeMagic = 0x43504F5344505231ULL;
+constexpr ULONGLONG ProbeMagic = 0x43504F5344505232ULL;
 constexpr wchar_t StartupRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t StartupValueName[] = L"CopyConfirm";
 std::atomic<std::uint64_t> latestAttempt{0};
@@ -65,6 +70,11 @@ public:
     ~Handle() { if (value_ && value_ != INVALID_HANDLE_VALUE) CloseHandle(value_); }
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
+    Handle(Handle&& other) noexcept : value_(std::exchange(other.value_, nullptr)) {}
+    Handle& operator=(Handle&& other) noexcept {
+        std::swap(value_, other.value_);
+        return *this;
+    }
     HANDLE Get() const { return value_; }
     explicit operator bool() const { return value_ && value_ != INVALID_HANDLE_VALUE; }
 private:
@@ -99,6 +109,18 @@ Language LoadLanguage(const std::wstring& path) {
 bool SaveLanguage(const std::wstring& path, Language language) {
     return !path.empty() && WritePrivateProfileStringW(L"General", L"Language",
         language == Language::English ? L"en" : L"zh-CN", path.c_str());
+}
+
+ConfirmationMode LoadConfirmationMode(const std::wstring& path) {
+    wchar_t value[16]{};
+    if (!path.empty())
+        GetPrivateProfileStringW(L"General", L"ClipboardMode", L"", value, _countof(value), path.c_str());
+    return _wcsicmp(value, L"strict") == 0 ? ConfirmationMode::Strict : ConfirmationMode::Metadata;
+}
+
+bool SaveConfirmationMode(const std::wstring& path, ConfirmationMode mode) {
+    return !path.empty() && WritePrivateProfileStringW(L"General", L"ClipboardMode",
+        mode == ConfirmationMode::Strict ? L"strict" : L"metadata", path.c_str());
 }
 
 struct StartupState {
@@ -142,7 +164,8 @@ LSTATUS SetStartup(bool enabled, const std::wstring& executable, const std::wstr
     return status;
 }
 
-HMENU BuildTrayMenu(Language language, bool isPaused, StartupState startup = {}) {
+HMENU BuildTrayMenu(Language language, bool isPaused, StartupState startup = {},
+                    ConfirmationMode mode = ConfirmationMode::Metadata) {
     const auto& text = Text(language);
     HMENU menu = CreatePopupMenu();
     if (!menu) return nullptr;
@@ -159,7 +182,9 @@ HMENU BuildTrayMenu(Language language, bool isPaused, StartupState startup = {})
     }
     const UINT startupFlags = MF_STRING | (startup.enabled ? MF_CHECKED : MF_UNCHECKED) |
         (startup.error == ERROR_SUCCESS ? MF_ENABLED : MF_GRAYED);
+    const UINT strictFlags = MF_STRING | (mode == ConfirmationMode::Strict ? MF_CHECKED : MF_UNCHECKED);
     if (!AppendMenuW(menu, MF_STRING, PopupSettingsCommand, PopupText(language).menu) ||
+        !AppendMenuW(menu, strictFlags, StrictModeCommand, text.strictMode) ||
         !AppendMenuW(menu, startupFlags, AutoStartCommand, text.autoStart) ||
         !AppendMenuW(menu, MF_SEPARATOR, 0, nullptr) ||
         !AppendMenuW(menu, MF_STRING, ExitCommand, text.exit)) {
@@ -182,267 +207,36 @@ std::wstring CurrentDesktopPath() {
         ObjectName(GetThreadDesktop(GetCurrentThreadId()));
 }
 
-Snapshot CurrentSnapshot(const CopyEvent& event) {
-    return Snapshot{GetClipboardSequenceNumber(), WindowPid(GetClipboardOwner()),
-        WindowPid(GetForegroundWindow()), IsWindow(reinterpret_cast<HWND>(event.sourceWindow)) != FALSE};
-}
-
-struct SharedProbe {
-    ULONGLONG magic{ProbeMagic};
-    ProbeTask request{};
-    ProbeResult result{};
-    DWORD testDelayMs{}; // Only used by isolated automated tests; always zero in normal use.
-};
-
-bool ReadableFormat(UINT format, HANDLE data) {
-    if (!data) return false;
-    if (format == CF_BITMAP) {
-        BITMAP bitmap{};
-        return GetObjectW(data, sizeof(bitmap), &bitmap) && bitmap.bmWidth > 0 && bitmap.bmHeight > 0;
-    }
-    if (format == CF_ENHMETAFILE) {
-        ENHMETAHEADER header{};
-        return GetEnhMetaFileHeader(static_cast<HENHMETAFILE>(data), sizeof(header), &header) != 0;
-    }
-    if (format == CF_HDROP)
-        return DragQueryFileW(static_cast<HDROP>(data), 0xFFFFFFFF, nullptr, 0) > 0 &&
-            DragQueryFileW(static_cast<HDROP>(data), 0, nullptr, 0) > 0;
-    const SIZE_T bytes = GlobalSize(data);
-    if (!bytes) return false;
-    const void* memory = GlobalLock(data);
-    if (!memory) return false;
-    bool valid = true;
-    if (format == CF_UNICODETEXT)
-        valid = bytes >= sizeof(wchar_t) && *static_cast<const wchar_t*>(memory) != L'\0';
-    else if (format == CF_TEXT || format == CF_OEMTEXT)
-        valid = *static_cast<const char*>(memory) != '\0';
-    else if (format == CF_DIB || format == CF_DIBV5) {
-        valid = bytes >= sizeof(BITMAPCOREHEADER);
-        if (valid) {
-            DWORD headerBytes{};
-            std::memcpy(&headerBytes, memory, sizeof(headerBytes));
-            valid = headerBytes >= sizeof(BITMAPCOREHEADER) && headerBytes <= bytes;
-        }
-    }
-    GlobalUnlock(data);
-    return valid;
-}
-
-ProbeResult InspectClipboard(const ProbeTask& task) {
-    ProbeResult result{task.copy.id};
-    if (GetClipboardSequenceNumber() != task.candidateSequence) {
-        result.status = ProbeStatus::Stale;
-        return result;
-    }
-    if (!OpenClipboard(nullptr)) {
-        result.status = ProbeStatus::Busy;
-        result.error = GetLastError();
-        return result;
-    }
-    // No content is copied into application storage. A handle is opened only
-    // to establish that a newly published format can actually be retrieved.
-    const HWND owner = GetClipboardOwner();
-    result.ownerPid = WindowPid(owner);
-    if (result.ownerPid != task.copy.sourcePid) {
-        result.status = ProbeStatus::WrongOwner;
-    } else if (GetClipboardSequenceNumber() != task.candidateSequence) {
-        result.status = ProbeStatus::Stale;
-    } else if (CountClipboardFormats() <= 0) {
-        result.status = ProbeStatus::NoData;
-    } else {
-        const UINT formats[] = {CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT, CF_HDROP,
-            CF_DIBV5, CF_DIB, CF_BITMAP, CF_ENHMETAFILE, CF_METAFILEPICT,
-            RegisterClipboardFormatW(L"HTML Format"),
-            RegisterClipboardFormatW(L"Rich Text Format"),
-            RegisterClipboardFormatW(L"PNG"), RegisterClipboardFormatW(L"image/png"),
-            RegisterClipboardFormatW(L"JFIF")};
-        result.status = ProbeStatus::Unsupported;
-        for (const UINT format : formats) {
-            if (!format || !IsClipboardFormatAvailable(format)) continue;
-            SetLastError(ERROR_SUCCESS);
-            const HANDLE data = GetClipboardData(format);
-            if (ReadableFormat(format, data)) {
-                result.status = ProbeStatus::Ok;
-                result.format = format;
-                break;
-            }
-            result.status = ProbeStatus::Unreadable;
-            result.error = GetLastError();
-        }
-        result.sequence = GetClipboardSequenceNumber();
-        if (GetClipboardOwner() != owner || WindowPid(GetClipboardOwner()) != task.copy.sourcePid)
-            result.status = ProbeStatus::WrongOwner;
-        if (!result.sequence || result.sequence == task.copy.baseline)
-            result.status = ProbeStatus::Stale;
-    }
-    CloseClipboard();
-    return result;
-}
-
-int ProbeEntry(HANDLE mapping) {
-    auto* shared = static_cast<SharedProbe*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedProbe)));
-    if (!shared) return 2;
-    if (shared->magic != ProbeMagic) { UnmapViewOfFile(shared); return 3; }
-    if (shared->testDelayMs) Sleep(std::min<DWORD>(shared->testDelayMs, 5000));
-    shared->result = InspectClipboard(shared->request);
-    UnmapViewOfFile(shared);
-    CloseHandle(mapping);
-    return 0;
-}
-
-// GetClipboardData may invoke another application's delayed renderer and
-// block. Run it in a short-lived child, with a timeout and a kill-on-close job,
-// so neither keyboard handling nor the resident application can get stuck.
-ProbeResult RunProbe(const ProbeTask& task, const std::wstring& desktop,
-                     DWORD timeout = ProbeTimeoutMs, DWORD testDelay = 0) {
-    ProbeResult result{task.copy.id};
-    SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
-    Handle mapping(CreateFileMappingW(INVALID_HANDLE_VALUE, &security, PAGE_READWRITE,
-                                     0, sizeof(SharedProbe), nullptr));
-    if (!mapping) { result.error = GetLastError(); return result; }
-    auto* shared = static_cast<SharedProbe*>(MapViewOfFile(mapping.Get(), FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedProbe)));
-    if (!shared) { result.error = GetLastError(); return result; }
-    new (shared) SharedProbe{};
-    shared->request = task;
-    shared->testDelayMs = testDelay;
-    Handle job(CreateJobObjectW(nullptr, nullptr));
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if (!job || !SetInformationJobObject(job.Get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
-        result.error = GetLastError();
-        UnmapViewOfFile(shared);
-        return result;
-    }
-    SIZE_T attributeBytes{};
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeBytes);
-    std::vector<BYTE> attributes(attributeBytes);
-    auto* attributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
-    if (!InitializeProcThreadAttributeList(attributeList, 1, 0, &attributeBytes)) {
-        result.error = GetLastError(); UnmapViewOfFile(shared); return result;
-    }
-    HANDLE inherited[] = {mapping.Get()};
-    const bool handlesSet = UpdateProcThreadAttribute(attributeList, 0,
-        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, sizeof(inherited), nullptr, nullptr) != FALSE;
-    STARTUPINFOEXW startup{};
-    startup.StartupInfo.cb = sizeof(startup);
-    startup.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
-    startup.StartupInfo.wShowWindow = SW_HIDE;
-    startup.StartupInfo.lpDesktop = const_cast<wchar_t*>(desktop.c_str());
-    startup.lpAttributeList = attributeList;
-    std::wstring command = L"\"" + ExecutablePath() + L"\" --probe " +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(mapping.Get()));
-    PROCESS_INFORMATION process{};
-    const bool created = handlesSet && CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
-        EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
-        nullptr, nullptr, &startup.StartupInfo, &process);
-    const DWORD startError = created ? ERROR_SUCCESS : GetLastError();
-    DeleteProcThreadAttributeList(attributeList);
-    if (!created) {
-        result.error = startError;
-        UnmapViewOfFile(shared);
-        return result;
-    }
-    Handle processHandle(process.hProcess);
-    Handle threadHandle(process.hThread);
-    if (!AssignProcessToJobObject(job.Get(), processHandle.Get())) {
-        result.error = GetLastError();
-        TerminateProcess(processHandle.Get(), 5);
-        WaitForSingleObject(processHandle.Get(), 1000);
-        UnmapViewOfFile(shared);
-        return result;
-    }
-    if (ResumeThread(threadHandle.Get()) == static_cast<DWORD>(-1)) {
-        result.error = GetLastError();
-        TerminateProcess(processHandle.Get(), 5);
-        WaitForSingleObject(processHandle.Get(), 1000);
-        UnmapViewOfFile(shared);
-        return result;
-    }
-    const ULONGLONG started = GetTickCount64();
-    while (true) {
-        const DWORD wait = WaitForSingleObject(processHandle.Get(), 20);
-        if (wait == WAIT_OBJECT_0) {
-            DWORD exitCode{};
-            GetExitCodeProcess(processHandle.Get(), &exitCode);
-            if (!exitCode && shared->magic == ProbeMagic) result = shared->result;
-            else result.error = exitCode;
-            break;
-        }
-        if (latestAttempt.load() != task.copy.id) {
-            result.status = ProbeStatus::Canceled;
-            TerminateProcess(processHandle.Get(), 6);
-            WaitForSingleObject(processHandle.Get(), 1000);
-            break;
-        }
-        if (GetTickCount64() - started >= timeout || wait == WAIT_FAILED) {
-            result.status = ProbeStatus::Timeout;
-            TerminateProcess(processHandle.Get(), 7);
-            WaitForSingleObject(processHandle.Get(), 1000);
-            break;
-        }
-    }
-    UnmapViewOfFile(shared);
-    return result;
-}
-
-class ProbeWorker {
-public:
-    explicit ProbeWorker(HWND target) : target_(target), desktop_(CurrentDesktopPath()),
-        thread_([this] { Loop(); }) {}
-    ~ProbeWorker() { Stop(); }
-    void Submit(ProbeTask task) {
-        { std::lock_guard lock(mutex_); queued_ = task; }
-        ready_.notify_one();
-    }
-    void Stop() {
-        { std::lock_guard lock(mutex_); stopping_ = true; queued_.reset(); }
-        latestAttempt.fetch_add(1);
-        ready_.notify_one();
-        if (thread_.joinable()) thread_.join();
-    }
-private:
-    void Loop() {
-        while (true) {
-            ProbeTask task;
-            {
-                std::unique_lock lock(mutex_);
-                ready_.wait(lock, [this] { return stopping_ || queued_.has_value(); });
-                if (stopping_) return;
-                task = *queued_;
-                queued_.reset();
-            }
-            auto* result = new (std::nothrow) ProbeResult(RunProbe(task, desktop_));
-            if (result && !PostMessageW(target_, ProbeMessage, 0, reinterpret_cast<LPARAM>(result))) delete result;
-        }
-    }
-    HWND target_{};
-    std::wstring desktop_;
-    std::mutex mutex_;
-    std::condition_variable ready_;
-    std::optional<ProbeTask> queued_;
-    bool stopping_{};
-    std::thread thread_;
-};
+#include "clipboard_probe.inc"
 
 thread_local KeyChord chord;
 LRESULT CALLBACK KeyboardCallback(int code, WPARAM message, LPARAM data) {
     if (code == HC_ACTION) {
         const auto* key = reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
         const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
-        const bool isC = key->vkCode == 'C';
-        if (isC && chord.Feed(isC, down, (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0,
-            (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0,
-            (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 || (key->flags & LLKHF_ALTDOWN),
-            ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0,
-            (key->flags & LLKHF_INJECTED) != 0, !paused.load())) {
-            const HWND source = GetForegroundWindow();
-            auto* event = new (std::nothrow) CopyEvent{
-                latestAttempt.fetch_add(1) + 1, GetTickCount64(), GetClipboardSequenceNumber(),
-                WindowPid(source), reinterpret_cast<std::uintptr_t>(source)};
-            if (event && !PostMessageW(mainWindow, CopyMessage, 0, reinterpret_cast<LPARAM>(event))) delete event;
+        if (key->vkCode == 'C' || key->vkCode == 'X') {
+            const auto shortcut = chord.Feed(key->vkCode, down, (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0,
+                (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0,
+                (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 || (key->flags & LLKHF_ALTDOWN),
+                ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0,
+                (key->flags & LLKHF_INJECTED) != 0, !paused.load());
+            if (shortcut == Shortcut::Cut) {
+                const auto id = latestAttempt.fetch_add(1) + 1;
+                PostMessageW(mainWindow, CutMessage, static_cast<WPARAM>(id), 0);
+            } else if (shortcut == Shortcut::Copy) {
+                const auto id = latestAttempt.fetch_add(1) + 1;
+                const auto now = GetTickCount64();
+                const auto source = IdentifyWindow(GetForegroundWindow());
+                auto* event = new (std::nothrow) CopyEvent{id, now, GetClipboardSequenceNumber(), source.pid, source.handle};
+                if (event && !PostMessageW(mainWindow, CopyMessage, 0, reinterpret_cast<LPARAM>(event))) delete event;
+            }
         }
     }
     return CallNextHookEx(nullptr, code, message, data);
+}
+
+void CALLBACK ForegroundCallback(HWINEVENTHOOK, DWORD, HWND window, LONG, LONG, DWORD, DWORD time) {
+    if (mainWindow) SendMessageW(mainWindow, ForegroundMessage, reinterpret_cast<WPARAM>(window), time);
 }
 
 class KeyboardThread {
@@ -451,27 +245,30 @@ public:
     using RemoveHook = decltype(&UnhookWindowsHookEx);
     explicit KeyboardThread(DWORD refreshInterval = KeyboardRefreshIntervalMs,
                             InstallHook install = SetWindowsHookExW,
-                            RemoveHook remove = UnhookWindowsHookEx)
-        : refreshInterval_(refreshInterval), install_(install), remove_(remove) {}
+                            RemoveHook remove = UnhookWindowsHookEx,
+                            DWORD startupTimeout = 3000, DWORD preQueueDelay = 0)
+        : refreshInterval_(refreshInterval), install_(install), remove_(remove),
+          startupTimeout_(startupTimeout), preQueueDelay_(preQueueDelay) {}
     bool Start() {
         if (thread_) return installed_.load();
-        ready_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!ready_) return false;
-        thread_ = CreateThread(nullptr, 0, Entry, this, 0, &threadId_);
-        if (!thread_) { CloseHandle(ready_); ready_ = nullptr; return false; }
-        const bool started = WaitForSingleObject(ready_, 3000) == WAIT_OBJECT_0 && installed_.load();
+        ready_ = Handle(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        stop_ = Handle(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (!ready_ || !stop_) { Stop(); return false; }
+        thread_ = Handle(CreateThread(nullptr, 0, Entry, this, 0, &threadId_));
+        if (!thread_) { Stop(); return false; }
+        const bool started = WaitForSingleObject(ready_.Get(), startupTimeout_) == WAIT_OBJECT_0 && installed_.load();
         if (!started) Stop();
         return started;
     }
     ~KeyboardThread() { Stop(); }
     void Stop() {
-        if (thread_) {
-            PostThreadMessageW(threadId_, WM_QUIT, 0, 0);
-            WaitForSingleObject(thread_, INFINITE);
-            CloseHandle(thread_);
-            thread_ = nullptr;
-        }
-        if (ready_) { CloseHandle(ready_); ready_ = nullptr; }
+        // Unlike PostThreadMessage, this also works before PeekMessage has
+        // created the thread queue, and before the thread has been scheduled.
+        if (stop_) SetEvent(stop_.Get());
+        if (thread_) WaitForSingleObject(thread_.Get(), INFINITE);
+        thread_ = Handle{};
+        ready_ = Handle{};
+        stop_ = Handle{};
         threadId_ = 0;
         installed_.store(false);
     }
@@ -495,15 +292,20 @@ private:
     }
     static DWORD WINAPI Entry(void* context) {
         auto& self = *static_cast<KeyboardThread*>(context);
+        const HANDLE stop = self.stop_.Get();
+        if (WaitForSingleObject(stop, self.preQueueDelay_) != WAIT_TIMEOUT) return 0;
         MSG message{};
         PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
         HHOOK hook{};
         const bool hooked = self.Refresh(hook);
         const UINT_PTR timer = hooked ? SetTimer(nullptr, 0, self.refreshInterval_, nullptr) : 0;
         self.installed_.store(hooked && timer != 0);
-        SetEvent(self.ready_);
-        if (self.installed_.load()) {
-            while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        SetEvent(self.ready_.Get());
+        bool quit = !self.installed_.load();
+        while (!quit && MsgWaitForMultipleObjectsEx(1, &stop, INFINITE, QS_ALLINPUT,
+                                                   MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1) {
+            while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                if (message.message == WM_QUIT) { quit = true; break; }
                 if (message.message == RefreshKeyboardMessage ||
                     (message.message == WM_TIMER && !message.hwnd && message.wParam == timer)) {
                     self.Refresh(hook);
@@ -518,13 +320,13 @@ private:
         self.installed_.store(false);
         return 0;
     }
-    HANDLE thread_{};
-    HANDLE ready_{};
+    Handle thread_, ready_, stop_;
     DWORD threadId_{};
     std::atomic<bool> installed_{false};
     DWORD refreshInterval_;
     InstallHook install_;
     RemoveHook remove_;
+    DWORD startupTimeout_, preQueueDelay_;
 };
 
 class ToastSurface {
@@ -541,7 +343,8 @@ public:
         }
         dc_ = nullptr; bitmap_ = nullptr; pixels_ = nullptr;
     }
-    bool Render(UINT dpi, Language language = Language::Chinese) {
+    bool Render(UINT dpi, Language language = Language::Chinese,
+                ConfirmationMode mode = ConfirmationMode::Metadata) {
         Reset();
         textFits_ = false;
         const float scale = static_cast<float>(dpi ? dpi : 96) / 96.0f;
@@ -591,6 +394,7 @@ public:
         graphics.FillPath(&paper, &panel);
         graphics.DrawPath(&border, &panel);
         const auto& text = Text(language);
+        const auto* caption = mode == ConfirmationMode::Strict ? text.clipboardReadable : text.clipboardUpdated;
         Gdiplus::Font font(text.fontFamily, text.fontSize, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
         Gdiplus::SolidBrush ink(Gdiplus::Color(255, 57, 57, 57));
         Gdiplus::StringFormat format;
@@ -600,9 +404,9 @@ public:
         const Gdiplus::RectF textBounds(8, PanelTop, 140, PanelHeight);
         Gdiplus::RectF measured;
         const Gdiplus::PointF origin(0, 0);
-        const bool measuredOk = graphics.MeasureString(text.copied, -1, &font, origin, &format, &measured) == Gdiplus::Ok;
+        const bool measuredOk = graphics.MeasureString(caption, -1, &font, origin, &format, &measured) == Gdiplus::Ok;
         textFits_ = measuredOk && measured.Width <= textBounds.Width && measured.Height <= textBounds.Height;
-        graphics.DrawString(text.copied, -1, &font, textBounds, &format, &ink);
+        graphics.DrawString(caption, -1, &font, textBounds, &format, &ink);
         return canvas.GetLastStatus() == Gdiplus::Ok;
     }
     bool SavePng(const wchar_t* path) {
@@ -646,14 +450,73 @@ std::optional<BYTE> ToastOpacity(ULONGLONG age, DWORD durationMs) {
     return BYTE{255};
 }
 
+void RecordDiagnostic(const std::wstring& settingsPath, const char* status, DWORD error, Tick elapsed) {
+    char line[160]{};
+    const int size = std::snprintf(line, sizeof(line), "%s error=0x%08lX elapsed_ms=%llu\n",
+        status, static_cast<unsigned long>(error), static_cast<unsigned long long>(elapsed));
+    if (size <= 0 || static_cast<size_t>(size) >= sizeof(line)) return;
+    OutputDebugStringA(line);
+    if (settingsPath.empty()) return;
+    const auto path = settingsPath + L".diagnostics.log";
+    Handle file(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    LARGE_INTEGER current{};
+    const LARGE_INTEGER zero{};
+    if (!file || !GetFileSizeEx(file.Get(), &current)) return;
+    if (current.QuadPart + size > 64 * 1024) {
+        if (!SetFilePointerEx(file.Get(), zero, nullptr, FILE_BEGIN) || !SetEndOfFile(file.Get())) return;
+    } else if (!SetFilePointerEx(file.Get(), zero, nullptr, FILE_END)) {
+        return;
+    }
+    DWORD written{};
+    WriteFile(file.Get(), line, static_cast<DWORD>(size), &written, nullptr);
+}
+
+const char* ProbeStatusName(ProbeStatus status) {
+    switch (status) {
+    case ProbeStatus::Ok: return "probe_ok";
+    case ProbeStatus::Busy: return "probe_busy";
+    case ProbeStatus::Stale: return "probe_stale";
+    case ProbeStatus::WrongOwner: return "probe_wrong_owner";
+    case ProbeStatus::NoData: return "probe_no_data";
+    case ProbeStatus::Unsupported: return "probe_unsupported";
+    case ProbeStatus::Unreadable: return "probe_unreadable";
+    case ProbeStatus::Timeout: return "probe_timeout";
+    case ProbeStatus::Canceled: return "probe_canceled";
+    case ProbeStatus::QueueExpired: return "probe_queue_expired";
+    case ProbeStatus::Pending: return "probe_pending";
+    case ProbeStatus::StartFailed: return "probe_start_failed";
+    }
+    return "probe_unknown";
+}
+
+struct AppServices {
+    decltype(&Shell_NotifyIconW) notifyIcon = Shell_NotifyIconW;
+    decltype(&Shell_NotifyIconGetRect) iconRect = Shell_NotifyIconGetRect;
+    decltype(&TrackPopupMenuEx) trackMenu = TrackPopupMenuEx;
+    decltype(&SetForegroundWindow) activate = SetForegroundWindow;
+    decltype(&ShowWindow) showWindow = ShowWindow;
+    decltype(&MessageBoxW) messageBox = MessageBoxW;
+    decltype(&windows_notification::ShowStartupNotification) startupNotification =
+        windows_notification::ShowStartupNotification;
+    Snapshot (*snapshot)() = CurrentSnapshot;
+    PopupDialogApi popupDialog{};
+};
+
 class App {
 public:
-    explicit App(std::wstring settingsPath = SettingsConfigPath(), std::wstring startupKey = StartupRunKey)
+    explicit App(std::wstring settingsPath = SettingsConfigPath(), std::wstring startupKey = StartupRunKey,
+                 AppServices services = {})
         : settingsPath_(std::move(settingsPath)), language_(LoadLanguage(settingsPath_)),
-          popupSettings_(LoadPopupSettings(settingsPath_)), startupKey_(std::move(startupKey)) {}
+          popupSettings_(LoadPopupSettings(settingsPath_)), mode_(LoadConfirmationMode(settingsPath_)),
+          startupKey_(std::move(startupKey)), services_(services) {}
     Language CurrentLanguage() const { return language_; }
     void ShowStartupNotification() const {
-        windows_notification::ShowStartupNotification(Text(language_).startupNotice);
+        const Tick started = GetTickCount64();
+        const HRESULT result = services_.startupNotification(Text(language_).startupNotice);
+        if (FAILED(result))
+            RecordDiagnostic(settingsPath_, "startup_notification_failed", static_cast<DWORD>(result),
+                GetTickCount64() - started);
     }
     StartupState CurrentStartup() const { return ReadStartup(ExecutablePath(), startupKey_); }
     NOTIFYICONDATAW TrayTooltip() const {
@@ -680,58 +543,92 @@ public:
             WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, appInstance, nullptr);
         if (!toast_ || !AddClipboardFormatListener(window_)) return false;
         listening_ = true;
-        if (!AddTray()) return false;
-        worker_ = std::make_unique<ProbeWorker>(window_);
+        foregroundHook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+            ForegroundCallback, 0, 0, WINEVENT_OUTOFCONTEXT);
+        if (!foregroundHook_) return false;
+        RestoreTray();
         return true;
     }
     void Shutdown() {
         if (keyboard_) keyboard_->Stop();
+        InvalidatePending();
+        if (foregroundHook_) {
+            UnhookWinEvent(foregroundHook_);
+            foregroundHook_ = nullptr;
+        }
         worker_.reset();
         if (listening_) RemoveClipboardFormatListener(window_);
         listening_ = false;
-        KillTimer(window_, PollTimer);
         KillTimer(window_, ToastTimer);
-        if (toast_) { DestroyWindow(toast_); toast_ = nullptr; }
-        NOTIFYICONDATAW icon{sizeof(icon)};
-        icon.hWnd = window_; icon.uID = 1;
-        Shell_NotifyIconW(NIM_DELETE, &icon);
+        KillTimer(window_, TrayRetryTimer);
+        trayRetryArmed_ = false;
+        if (toast_) {
+            DestroyWindow(toast_);
+            toast_ = nullptr;
+            UnregisterClassW(L"CopyConfirm.Toast.1", appInstance);
+        }
+        if (trayRegistered_) {
+            auto icon = TrayTooltip();
+            services_.notifyIcon(NIM_DELETE, &icon);
+            trayRegistered_ = false;
+        }
     }
     LRESULT Message(UINT message, WPARAM wParam, LPARAM lParam) {
-        if (message == taskbarCreated_ && taskbarCreated_) { AddTray(); return 0; }
+        if (message == taskbarCreated_ && taskbarCreated_) { RestoreTray(); return 0; }
         switch (message) {
         case CopyMessage: {
             std::unique_ptr<CopyEvent> copy(reinterpret_cast<CopyEvent*>(lParam));
-            if (paused.load() || copy->id != latestAttempt.load()) return 0;
+            if (!copy || paused.load() || suspended_ || copy->id != latestAttempt.load()) return 0;
+            CancelPending();
             HideToast();
-            gate_.Begin(*copy);
-            if (gate_.Pending()) { SetTimer(window_, PollTimer, 25, nullptr); Observe(); }
+            if (!foreground_.LeftSince(*copy)) gate_.Begin(*copy, mode_);
+            ObserveCopy();
             return 0;
         }
+        case CutMessage:
+            if (gate_.Attempt() && gate_.Attempt()->id < wParam) CancelPending();
+            if (wParam == latestAttempt.load() && confirmedSequence_) HideToast();
+            return 0;
+        case ForegroundMessage:
+            foreground_.Record(static_cast<std::uintptr_t>(wParam), static_cast<DWORD>(lParam));
+            if (gate_.Attempt() && foreground_.LeftSince(*gate_.Attempt())) CancelPending();
+            return 0;
         case WM_CLIPBOARDUPDATE:
             if (visible_ && ToastClipboardChanged()) HideToast();
-            Observe();
+            ObserveCopy();
             return 0;
         case ProbeMessage: {
             std::unique_ptr<ProbeResult> result(reinterpret_cast<ProbeResult*>(lParam));
-            if (!gate_.Attempt() || result->id != latestAttempt.load()) return 0;
-            const CopyEvent copy = *gate_.Attempt();
-            if (gate_.Complete(GetTickCount64(), *result, CurrentSnapshot(copy))) {
-                KillTimer(window_, PollTimer);
-                ShowToast(reinterpret_cast<HWND>(copy.sourceWindow), popupSettings_, result->sequence);
-            } else Observe();
+            if (!result) return 0;
+            if (ActiveCopy() && result->key.attempt == gate_.Attempt()->id)
+                ApplyCopyStep(gate_.Complete(GetTickCount64(), *result, services_.snapshot()));
+            if (mode_ == ConfirmationMode::Strict)
+                RecordDiagnostic(settingsPath_, ProbeStatusName(result->status), result->error, result->elapsedMs);
             return 0;
         }
         case WM_TIMER:
-            if (wParam == PollTimer) Observe();
+            if (wParam == CopyTimer && ActiveCopy()) {
+                const auto now = GetTickCount64();
+                if (gate_.Expired(now)) CancelPending();
+                else if (const auto wake = gate_.WakeAt(); wake && now >= *wake) ObserveCopy();
+            }
             if (wParam == ToastTimer) AnimateToast();
+            if (wParam == TrayRetryTimer && trayRetryArmed_) RetryTray();
             return 0;
-        case TrayMessage:
-            if (!editingPopupSettings_ && (LOWORD(lParam) == WM_CONTEXTMENU || LOWORD(lParam) == WM_RBUTTONUP))
-                TrayMenu();
+        case TrayMessage: {
+            const UINT event = LOWORD(lParam);
+            if (!editingPopupSettings_ && !showingTrayMenu_ &&
+                (event == WM_CONTEXTMENU || event == WM_RBUTTONUP || event == NIN_KEYSELECT))
+                TrayMenu(event, wParam);
             return 0;
+        }
         case WM_COMMAND:
             if (LOWORD(wParam) == PopupSettingsCommand) {
                 OpenPopupSettings();
+                return 0;
+            }
+            if (LOWORD(wParam) == StrictModeCommand) {
+                ToggleMode();
                 return 0;
             }
             if (LOWORD(wParam) == ExitCommand) DestroyWindow(window_);
@@ -750,34 +647,42 @@ public:
                         nullptr, static_cast<DWORD>(error), 0, detail, _countof(detail), nullptr);
                     const auto& text = Text(language_);
                     const std::wstring errorMessage = std::wstring(text.autoStartError) + L"\n\n" + detail;
-                    MessageBoxW(window_, errorMessage.c_str(), AppName, MB_OK | MB_ICONERROR);
+                    services_.messageBox(window_, errorMessage.c_str(), AppName, MB_OK | MB_ICONERROR);
                 }
             }
             if (LOWORD(wParam) == PauseCommand) {
                 paused.store(!paused.load());
-                latestAttempt.fetch_add(1);
-                gate_.Cancel(); HideToast(); KillTimer(window_, PollTimer);
+                InvalidatePending();
+                HideToast();
                 UpdateTooltip();
             }
             if (LOWORD(wParam) == ChineseCommand || LOWORD(wParam) == EnglishCommand) {
-                language_ = LOWORD(wParam) == EnglishCommand ? Language::English : Language::Chinese;
-                SaveLanguage(settingsPath_, language_);
-                HideToast();
-                UpdateTooltip();
+                const auto chosen = LOWORD(wParam) == EnglishCommand ? Language::English : Language::Chinese;
+                if (chosen != language_) {
+                    if (SaveLanguage(settingsPath_, chosen)) {
+                        language_ = chosen;
+                        HideToast();
+                        UpdateTooltip();
+                    } else {
+                        services_.messageBox(window_, Text(language_).languageSaveError, AppName, MB_OK | MB_ICONERROR);
+                    }
+                }
             }
             return 0;
         case WM_POWERBROADCAST:
             if (wParam == PBT_APMSUSPEND || wParam == PBT_APMRESUMEAUTOMATIC ||
                 wParam == PBT_APMRESUMESUSPEND) {
-                latestAttempt.fetch_add(1);
-                gate_.Cancel();
+                suspended_ = wParam == PBT_APMSUSPEND;
+                InvalidatePending();
                 HideToast();
-                if (window_) KillTimer(window_, PollTimer);
                 if (wParam != PBT_APMSUSPEND && keyboard_) keyboard_->RequestRefresh();
             }
             return TRUE;
         case WM_QUERYENDSESSION:
             return TRUE;
+        case WM_ENDSESSION:
+            if (wParam) DestroyWindow(window_);
+            return 0;
         case WM_DESTROY:
             Shutdown();
             PostQuitMessage(0);
@@ -787,45 +692,131 @@ public:
         }
     }
 private:
-    void Observe() {
-        if (!gate_.Attempt()) { KillTimer(window_, PollTimer); return; }
-        if (paused.load() || gate_.Attempt()->id != latestAttempt.load()) {
-            gate_.Cancel(); KillTimer(window_, PollTimer); return;
+    void CancelPending() {
+        gate_.Cancel();
+        if (worker_) worker_->Cancel();
+        if (window_) KillTimer(window_, CopyTimer);
+    }
+    void InvalidatePending() {
+        latestAttempt.fetch_add(1);
+        CancelPending();
+    }
+    bool ActiveCopy() {
+        if (!gate_.Attempt()) return false;
+        if (!paused.load() && !suspended_ && gate_.Attempt()->id == latestAttempt.load()) return true;
+        CancelPending();
+        return false;
+    }
+    void ObserveCopy() {
+        if (ActiveCopy()) ApplyCopyStep(gate_.Observe(GetTickCount64(), services_.snapshot()));
+    }
+    void ApplyCopyStep(const CopyStep& step) {
+        if (step.confirmation)
+            ShowToast(reinterpret_cast<HWND>(step.confirmation->sourceWindow), popupSettings_, step.confirmation);
+        if (step.probe && ActiveCopy()) {
+            const Tick started = GetTickCount64();
+            DWORD error = ERROR_SUCCESS;
+            try {
+                if (!worker_) worker_ = std::make_unique<ProbeWorker>(window_);
+                error = worker_->Submit(*step.probe);
+            } catch (const std::system_error& failure) {
+                error = static_cast<DWORD>(failure.code().value());
+            } catch (const std::bad_alloc&) {
+                error = ERROR_NOT_ENOUGH_MEMORY;
+            }
+            if (error != ERROR_SUCCESS) {
+                CancelPending();
+                RecordDiagnostic(settingsPath_, "probe_queue_failed", error, GetTickCount64() - started);
+            }
         }
-        if (auto task = gate_.Observe(GetTickCount64(), CurrentSnapshot(*gate_.Attempt())))
-            worker_->Submit(*task);
-        if (!gate_.Pending()) KillTimer(window_, PollTimer);
+        const auto now = GetTickCount64();
+        if (const auto wake = gate_.WakeAt(); wake && !gate_.Expired(now)) {
+            if (!SetTimer(window_, CopyTimer, static_cast<UINT>(*wake > now ? *wake - now : 1), nullptr))
+                CancelPending();
+        } else {
+            CancelPending();
+        }
+    }
+    void ToggleMode() {
+        const auto& text = Text(language_);
+        const auto next = mode_ == ConfirmationMode::Strict ? ConfirmationMode::Metadata : ConfirmationMode::Strict;
+        if (next == ConfirmationMode::Strict &&
+            services_.messageBox(window_, text.strictExplanation, text.strictMode,
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION)
+                != IDYES) return;
+        if (!SaveConfirmationMode(settingsPath_, next)) {
+            services_.messageBox(window_, text.modeSaveError, text.strictMode, MB_OK | MB_ICONERROR);
+            return;
+        }
+        mode_ = next;
+        InvalidatePending();
+        HideToast();
+        if (mode_ == ConfirmationMode::Metadata) worker_.reset();
     }
     bool AddTray() {
         auto icon = TrayTooltip();
         icon.uFlags |= NIF_ICON | NIF_MESSAGE;
         icon.uCallbackMessage = TrayMessage;
         icon.hIcon = LoadIconW(appInstance, MAKEINTRESOURCEW(101));
-        if (!Shell_NotifyIconW(NIM_ADD, &icon)) return false;
+        if (!services_.notifyIcon(NIM_ADD, &icon)) return false;
         icon.uVersion = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &icon);
+        trayVersion4_ = services_.notifyIcon(NIM_SETVERSION, &icon) != FALSE;
         return true;
     }
-    void UpdateTooltip() {
-        auto icon = TrayTooltip();
-        Shell_NotifyIconW(NIM_MODIFY, &icon);
+    void RestoreTray() {
+        trayRegistered_ = false;
+        trayVersion4_ = false;
+        trayRetry_ = 0;
+        RetryTray();
     }
-    void TrayMenu() {
-        HMENU menu = BuildTrayMenu(language_, paused.load(), CurrentStartup());
+    void RetryTray() {
+        constexpr UINT delays[]{250, 500, 1000, 2000, 4000};
+        KillTimer(window_, TrayRetryTimer);
+        trayRetryArmed_ = false;
+        if (trayRegistered_) return;
+        trayRegistered_ = AddTray();
+        if (!trayRegistered_ && trayRetry_ < _countof(delays))
+            trayRetryArmed_ = SetTimer(window_, TrayRetryTimer, delays[trayRetry_++], nullptr) != 0;
+    }
+    void UpdateTooltip() {
+        if (!trayRegistered_) return;
+        auto icon = TrayTooltip();
+        services_.notifyIcon(NIM_MODIFY, &icon);
+    }
+    void TrayMenu(UINT event, WPARAM anchor) {
+        HMENU menu = BuildTrayMenu(language_, paused.load(), CurrentStartup(), mode_);
         if (!menu) return;
-        POINT point{}; GetCursorPos(&point);
-        SetForegroundWindow(window_);
-        const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-            point.x, point.y, 0, window_, nullptr);
+        NOTIFYICONIDENTIFIER icon{sizeof(icon)};
+        icon.hWnd = window_; icon.uID = 1;
+        TPMPARAMS placement{sizeof(placement)};
+        POINT point{};
+        const bool anchored = SUCCEEDED(services_.iconRect(&icon, &placement.rcExclude));
+        if (anchored) {
+            const auto& rect = placement.rcExclude;
+            point = {rect.left + (rect.right - rect.left) / 2, rect.top + (rect.bottom - rect.top) / 2};
+        } else if (trayVersion4_ && (event == NIN_KEYSELECT || event == WM_RBUTTONUP)) {
+            point = {GET_X_LPARAM(anchor), GET_Y_LPARAM(anchor)};
+        } else {
+            GetCursorPos(&point);
+        }
+        showingTrayMenu_ = true;
+        services_.activate(window_);
+        const UINT command = static_cast<UINT>(services_.trackMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point.x, point.y, window_, anchored ? &placement : nullptr));
+        showingTrayMenu_ = false;
         DestroyMenu(menu);
         if (command) PostMessageW(window_, WM_COMMAND, command, 0);
+        else {
+            auto identity = TrayTooltip();
+            services_.notifyIcon(NIM_SETFOCUS, &identity);
+        }
         PostMessageW(window_, WM_NULL, 0, 0);
     }
     void OpenPopupSettings() {
         if (editingPopupSettings_) return;
         editingPopupSettings_ = true;
         PopupSettingsDialog dialog(language_, popupSettings_, settingsPath_,
-            [this](HWND previewWindow, PopupSettings draft) { return ShowToast(previewWindow, draft); });
+            [this](HWND previewWindow, PopupSettings draft) { return ShowToast(previewWindow, draft); }, services_.popupDialog);
         const INT_PTR result = dialog.Show(appInstance, window_);
         editingPopupSettings_ = false;
         if (visible_ && !confirmedSequence_) HideToast();
@@ -833,10 +824,10 @@ private:
             popupSettings_ = dialog.Settings();
         } else if (result == -1) {
             const auto& text = PopupText(language_);
-            MessageBoxW(window_, text.openError, text.title, MB_OK | MB_ICONERROR);
+            services_.messageBox(window_, text.openError, text.title, MB_OK | MB_ICONERROR);
         }
     }
-    bool ShowToast(HWND source, PopupSettings settings, std::optional<DWORD> sequence = std::nullopt) {
+    bool ShowToast(HWND source, PopupSettings settings, std::optional<Confirmation> confirmation = std::nullopt) {
         HideToast();
         if (!toast_) return false;
         MONITORINFO monitor{sizeof(monitor)};
@@ -848,20 +839,28 @@ private:
         if (!SetWindowPos(toast_, nullptr, centerX, centerY, 1, 1, SWP_NOZORDER | SWP_NOACTIVATE)) return false;
         const UINT monitorDpi = GetDpiForWindow(toast_);
         const int dpi = static_cast<int>(monitorDpi ? monitorDpi : USER_DEFAULT_SCREEN_DPI);
-        if (!surface_.Render(static_cast<UINT>(dpi), language_)) return false;
+        if (!surface_.Render(static_cast<UINT>(dpi), language_, mode_)) return false;
         const auto placement = PlaceToast(work, {surface_.width, surface_.height},
             MulDiv(ToastSurface::PanelTop + ToastSurface::PanelHeight, dpi, USER_DEFAULT_SCREEN_DPI),
             MulDiv(settings.bottomGap, dpi, USER_DEFAULT_SCREEN_DPI));
         if (!placement) return false;
         placement_ = *placement;
         if (!PaintToast(0) || !SetTimer(window_, ToastTimer, 16, nullptr)) return false;
+        if (confirmation) {
+            const auto snapshot = services_.snapshot();
+            if (!ActiveCopy() || !gate_.Confirm(GetTickCount64(), *confirmation, latestAttempt.load(), snapshot) ||
+                confirmation->attempt != latestAttempt.load()) {
+                KillTimer(window_, ToastTimer);
+                return false;
+            }
+        }
 
         // An empty sequence marks a preview, which is independent of clipboard changes.
-        confirmedSequence_ = sequence;
+        confirmedSequence_ = confirmation ? std::optional<DWORD>{confirmation->sequence} : std::nullopt;
         toastDurationMs_ = settings.DurationMs();
         toastStarted_ = GetTickCount64();
         visible_ = true;
-        ShowWindow(toast_, SW_SHOWNOACTIVATE);
+        services_.showWindow(toast_, SW_SHOWNOACTIVATE);
         return true;
     }
     bool PaintToast(BYTE opacity) {
@@ -879,14 +878,17 @@ private:
         if (!opacity || ToastClipboardChanged() || !PaintToast(*opacity)) HideToast();
     }
     void HideToast() {
-        if (toast_) ShowWindow(toast_, SW_HIDE);
+        if (toast_) services_.showWindow(toast_, SW_HIDE);
         visible_ = false;
         confirmedSequence_.reset();
         if (window_) KillTimer(window_, ToastTimer);
     }
     HWND window_{}, toast_{};
     UINT taskbarCreated_{};
+    size_t trayRetry_{};
     CopyGate gate_;
+    ForegroundHistory foreground_;
+    HWINEVENTHOOK foregroundHook_{};
     std::unique_ptr<ProbeWorker> worker_;
     KeyboardThread* keyboard_{};
     ToastSurface surface_;
@@ -895,11 +897,15 @@ private:
     DWORD toastDurationMs_{};
     std::optional<DWORD> confirmedSequence_;
     bool visible_{}, listening_{};
+    bool suspended_{};
+    bool trayRegistered_{}, trayVersion4_{}, trayRetryArmed_{}, showingTrayMenu_{};
     bool editingPopupSettings_{};
     std::wstring settingsPath_;
-    Language language_{Language::Chinese};
+    Language language_;
     PopupSettings popupSettings_;
+    ConfirmationMode mode_;
     std::wstring startupKey_;
+    AppServices services_;
 };
 
 LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -921,6 +927,8 @@ int RunReadOnlyProbeTest(const wchar_t* reportPath);
 int RunLanguageTests(const wchar_t* reportPath);
 int RunStartupTests(const wchar_t* reportPath);
 int RunKeyboardRecoveryTests(const wchar_t* reportPath);
+int RunPopupUiTests(const wchar_t* reportPath);
+int RunLifecycleTests(const wchar_t* reportPath);
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
@@ -948,20 +956,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         Gdiplus::GdiplusShutdown(graphicsToken);
         return result;
     }
-    if (args.size() == 3 && args[1] == L"--language-test") {
-        const int result = RunLanguageTests(args[2].c_str());
-        Gdiplus::GdiplusShutdown(graphicsToken);
-        return result;
-    }
-    if (args.size() == 3 && args[1] == L"--startup-test") {
-        const int result = RunStartupTests(args[2].c_str());
-        Gdiplus::GdiplusShutdown(graphicsToken);
-        return result;
-    }
-    if (args.size() == 3 && args[1] == L"--smoke-test") {
-        const int result = RunSmokeTest(args[2].c_str());
-        Gdiplus::GdiplusShutdown(graphicsToken);
-        return result;
+    if (args.size() == 3) {
+        int (*test)(const wchar_t*) = nullptr;
+        if (args[1] == L"--language-test") test = RunLanguageTests;
+        if (args[1] == L"--startup-test") test = RunStartupTests;
+        if (args[1] == L"--smoke-test") test = RunSmokeTest;
+        if (args[1] == L"--popup-ui-test") test = RunPopupUiTests;
+        if (args[1] == L"--lifecycle-test") test = RunLifecycleTests;
+        if (test) {
+            const int result = test(args[2].c_str());
+            Gdiplus::GdiplusShutdown(graphicsToken);
+            return result;
+        }
     }
     Handle singleInstance(CreateMutexW(nullptr, FALSE, L"Local\\CopyConfirm.Resident.1"));
     if (!singleInstance || GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -1006,3 +1012,5 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 }
 
 #include "selftest.inc"
+#include "popup_ui_selftest.inc"
+#include "lifecycle_selftest.inc"

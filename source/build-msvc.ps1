@@ -10,18 +10,24 @@ $taskVcvars = Join-Path $taskVs 'VC\Auxiliary\Build\vcvars64.bat'
 $taskEnvLines = & $env:ComSpec /d /s /c ('call "' + $taskVcvars + '" >nul && set')
 if ($LASTEXITCODE -ne 0) { throw 'Visual Studio environment setup failed.' }
 $taskSavedEnvironment = @{}
-foreach ($line in $taskEnvLines) {
-    $parts = $line -split '=', 2
-    if ($parts.Count -eq 2 -and $parts[0] -and !$parts[0].StartsWith('=')) {
-        $taskSavedEnvironment[$parts[0]] = [Environment]::GetEnvironmentVariable($parts[0], 'Process')
-        [Environment]::SetEnvironmentVariable($parts[0], $parts[1], 'Process')
-    }
-}
-New-Item -ItemType Directory -Path $BuildDirectory -Force | Out-Null
-$taskBuildPath = (Resolve-Path -LiteralPath $BuildDirectory).Path
-$taskOutput = Join-Path (Split-Path -Parent $PSScriptRoot) 'CopyConfirm.exe'
-Push-Location -LiteralPath $PSScriptRoot
+$taskLocationPushed = $false
 try {
+    foreach ($line in $taskEnvLines) {
+        $parts = $line -split '=', 2
+        if ($parts.Count -eq 2 -and $parts[0] -and !$parts[0].StartsWith('=')) {
+            $taskSavedEnvironment[$parts[0]] = [Environment]::GetEnvironmentVariable($parts[0], 'Process')
+            [Environment]::SetEnvironmentVariable($parts[0], $parts[1], 'Process')
+        }
+    }
+    $taskBuildPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildDirectory)
+    try {
+        [IO.Directory]::CreateDirectory($taskBuildPath) | Out-Null
+    } catch {
+        throw "Cannot create the MSVC build directory '$taskBuildPath'. $($_.Exception.Message)"
+    }
+    $taskOutput = Join-Path (Split-Path -Parent $PSScriptRoot) 'CopyConfirm.exe'
+    Push-Location -LiteralPath $PSScriptRoot
+    $taskLocationPushed = $true
     & rc.exe '/nologo' '/c65001' '/fo' (Join-Path $taskBuildPath 'CopyConfirm.res') 'CopyConfirm.rc'
     if ($LASTEXITCODE -ne 0) { throw 'Resource compilation failed.' }
     & cl.exe '/nologo' '/std:c++20' '/O2' '/W4' '/WX' '/EHsc' '/MT' '/utf-8' `
@@ -32,8 +38,15 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'C++ compilation failed.' }
     Get-Item -LiteralPath $taskOutput | Select-Object FullName,Length
 } finally {
-    Pop-Location
-    foreach ($name in $taskSavedEnvironment.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $taskSavedEnvironment[$name], 'Process')
+    try {
+        if ($taskLocationPushed) { Pop-Location }
+    } finally {
+        foreach ($name in $taskSavedEnvironment.Keys) {
+            if ($null -eq $taskSavedEnvironment[$name]) {
+                Remove-Item -LiteralPath ('Env:' + $name) -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $taskSavedEnvironment[$name], 'Process')
+            }
+        }
     }
 }
