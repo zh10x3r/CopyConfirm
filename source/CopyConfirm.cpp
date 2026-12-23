@@ -25,12 +25,14 @@
 #include <new>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
 #include "detector.hpp"
 #include "localization.hpp"
+#include "color_schemes.hpp"
 #include "popup_dialog.hpp"
 #include "windows_notification.hpp"
 
@@ -55,6 +57,8 @@ constexpr UINT PopupSettingsCommand = 104;
 constexpr UINT StrictModeCommand = 105;
 constexpr UINT ChineseCommand = 201;
 constexpr UINT EnglishCommand = 202;
+constexpr UINT FirstSchemeCommand = 401;
+constexpr UINT LastSchemeCommand = FirstSchemeCommand + SchemeCount - 1;
 constexpr ULONGLONG ProbeMagic = 0x43504F5344505232ULL;
 constexpr wchar_t StartupRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t StartupValueName[] = L"CopyConfirm";
@@ -165,7 +169,7 @@ LSTATUS SetStartup(bool enabled, const std::wstring& executable, const std::wstr
 }
 
 HMENU BuildTrayMenu(Language language, bool isPaused, StartupState startup = {},
-                    ConfirmationMode mode = ConfirmationMode::Metadata) {
+                    ConfirmationMode mode = ConfirmationMode::Metadata, UINT scheme = 0) {
     const auto& text = Text(language);
     HMENU menu = CreatePopupMenu();
     if (!menu) return nullptr;
@@ -179,6 +183,17 @@ HMENU BuildTrayMenu(Language language, bool isPaused, StartupState startup = {},
     if (!success) { DestroyMenu(languages); DestroyMenu(menu); return nullptr; }
     if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(languages), L"language")) {
         DestroyMenu(languages); DestroyMenu(menu); return nullptr;
+    }
+    HMENU schemes = CreatePopupMenu();
+    if (!schemes) { DestroyMenu(menu); return nullptr; }
+    for (UINT i = 0; i < SchemeCount; ++i) {
+        if (!AppendMenuW(schemes, MF_STRING, FirstSchemeCommand + i, ColorSchemes[i].Name(language))) {
+            DestroyMenu(schemes); DestroyMenu(menu); return nullptr;
+        }
+    }
+    if (!CheckMenuRadioItem(schemes, FirstSchemeCommand, LastSchemeCommand, FirstSchemeCommand + scheme, MF_BYCOMMAND) ||
+        !AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(schemes), text.colorScheme)) {
+        DestroyMenu(schemes); DestroyMenu(menu); return nullptr;
     }
     const UINT startupFlags = MF_STRING | (startup.enabled ? MF_CHECKED : MF_UNCHECKED) |
         (startup.error == ERROR_SUCCESS ? MF_ENABLED : MF_GRAYED);
@@ -329,10 +344,25 @@ private:
     DWORD startupTimeout_, preQueueDelay_;
 };
 
+// Fixed phrases typeset as a single path each, so every PC renders the same weight and spacing.
+struct CaptionArt {
+    const Gdiplus::PointF* points;
+    const BYTE* types;
+    int count;
+};
+#include "caption_art.inc"
+
 class ToastSurface {
 public:
+    static constexpr int PanelLeft = 4;
     static constexpr int PanelTop = 3;
-    static constexpr int PanelHeight = 38;
+    static constexpr int PanelHeight = 34;
+    static constexpr int PanelWidth = 94;
+    static constexpr float PanelRadius = 10.0f;
+    static constexpr int IconInset = 10;
+    static constexpr int IconDiameter = 20;
+    static constexpr int CanvasWidth = PanelWidth + 2 * PanelLeft;
+    static constexpr int CanvasHeight = PanelHeight + 8;
 
     ~ToastSurface() { Reset(); }
     void Reset() {
@@ -344,12 +374,14 @@ public:
         dc_ = nullptr; bitmap_ = nullptr; pixels_ = nullptr;
     }
     bool Render(UINT dpi, Language language = Language::Chinese,
-                ConfirmationMode mode = ConfirmationMode::Metadata) {
+                const ColorScheme& scheme = ColorSchemes[0]) {
         Reset();
         textFits_ = false;
-        const float scale = static_cast<float>(dpi ? dpi : 96) / 96.0f;
-        width = static_cast<int>(156 * scale);
-        height = static_cast<int>(46 * scale);
+        const int renderDpi = static_cast<int>(dpi ? dpi : USER_DEFAULT_SCREEN_DPI);
+        const float scale = static_cast<float>(renderDpi) / USER_DEFAULT_SCREEN_DPI;
+        // Use the same pixel rounding as the panel's work-area placement at fractional scales.
+        width = MulDiv(CanvasWidth, renderDpi, USER_DEFAULT_SCREEN_DPI);
+        height = MulDiv(CanvasHeight, renderDpi, USER_DEFAULT_SCREEN_DPI);
         BITMAPINFO info{};
         info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         info.bmiHeader.biWidth = width;
@@ -370,7 +402,6 @@ public:
         Gdiplus::Bitmap canvas(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(pixels_));
         Gdiplus::Graphics graphics(&canvas);
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
         graphics.ScaleTransform(scale, scale);
         auto rounded = [](Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float radius) {
             const float d = radius * 2;
@@ -382,32 +413,46 @@ public:
         };
         for (int layer = 3; layer >= 1; --layer) {
             Gdiplus::GraphicsPath shadow;
-            rounded(shadow, 4.0f - layer, 5.0f - layer,
-                148.0f + layer * 2, 38.0f + layer * 2, 8.0f + layer);
+            rounded(shadow, PanelLeft - static_cast<float>(layer), PanelTop + 2.0f - layer,
+                PanelWidth + layer * 2.0f, PanelHeight + layer * 2.0f, PanelRadius + layer);
             Gdiplus::SolidBrush shade(Gdiplus::Color(6, 0, 0, 0));
             graphics.FillPath(&shade, &shadow);
         }
         Gdiplus::GraphicsPath panel;
-        rounded(panel, 4, PanelTop, 148, PanelHeight, 8);
-        Gdiplus::SolidBrush paper(Gdiplus::Color(250, 253, 253, 253));
-        Gdiplus::Pen border(Gdiplus::Color(80, 210, 210, 210), 0.7f);
+        rounded(panel, PanelLeft, PanelTop, PanelWidth, PanelHeight, PanelRadius);
+        Gdiplus::SolidBrush paper{Gdiplus::Color(scheme.background)};
+        Gdiplus::Pen border(Gdiplus::Color(scheme.border), 1.0f);
+        // Replace the shadow under the panel so the background keeps its exact alpha.
+        graphics.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
         graphics.FillPath(&paper, &panel);
+        graphics.SetCompositingMode(Gdiplus::CompositingModeSourceOver);
         graphics.DrawPath(&border, &panel);
-        const auto& text = Text(language);
-        const auto* caption = mode == ConfirmationMode::Strict ? text.clipboardReadable : text.clipboardUpdated;
-        Gdiplus::Font font(text.fontFamily, text.fontSize, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::SolidBrush ink(Gdiplus::Color(255, 57, 57, 57));
-        Gdiplus::StringFormat format;
-        format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        format.SetAlignment(Gdiplus::StringAlignmentCenter);
-        format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        const Gdiplus::RectF textBounds(8, PanelTop, 140, PanelHeight);
+
+        // Draw the check at device scale without depending on a font's symbol coverage.
+        constexpr float iconX = PanelLeft + IconInset + IconDiameter / 2.0f;
+        constexpr float centerY = PanelTop + PanelHeight / 2.0f;
+        Gdiplus::SolidBrush badge{Gdiplus::Color(scheme.icon)};
+        graphics.FillEllipse(&badge, PanelLeft + IconInset, PanelTop + (PanelHeight - IconDiameter) / 2,
+            IconDiameter, IconDiameter);
+        Gdiplus::Pen check(Gdiplus::Color(scheme.checkmark), 2.0f);
+        check.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+        check.SetLineJoin(Gdiplus::LineJoinRound);
+        const Gdiplus::PointF points[]{{iconX - 5, centerY}, {iconX - 1.5f, centerY + 3.5f}, {iconX + 5, centerY - 3.5f}};
+        graphics.DrawLines(&check, points, _countof(points));
+
+        const auto& art = language == Language::English ? EnglishCaption : ChineseCaption;
+        Gdiplus::GraphicsPath caption(art.points, art.types, art.count, Gdiplus::FillModeWinding);
+        constexpr int textLeft = IconInset + IconDiameter + 1;
+        constexpr int textRight = PanelWidth - 3;
+        const Gdiplus::RectF textBounds(PanelLeft + textLeft, PanelTop, textRight - textLeft, PanelHeight);
+        Gdiplus::Matrix position;
+        position.Translate(textBounds.X + textBounds.Width / 2, centerY);
         Gdiplus::RectF measured;
-        const Gdiplus::PointF origin(0, 0);
-        const bool measuredOk = graphics.MeasureString(caption, -1, &font, origin, &format, &measured) == Gdiplus::Ok;
-        textFits_ = measuredOk && measured.Width <= textBounds.Width && measured.Height <= textBounds.Height;
-        graphics.DrawString(caption, -1, &font, textBounds, &format, &ink);
-        return canvas.GetLastStatus() == Gdiplus::Ok;
+        if (caption.GetLastStatus() != Gdiplus::Ok || caption.Transform(&position) != Gdiplus::Ok ||
+            caption.GetBounds(&measured) != Gdiplus::Ok) return false;
+        textFits_ = measured.Width > 0 && measured.Height > 0 && textBounds.Contains(measured);
+        Gdiplus::SolidBrush ink{Gdiplus::Color(scheme.caption)};
+        return graphics.FillPath(&ink, &caption) == Gdiplus::Ok && canvas.GetLastStatus() == Gdiplus::Ok;
     }
     bool SavePng(const wchar_t* path) {
         Gdiplus::Bitmap image(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(pixels_));
@@ -508,9 +553,11 @@ public:
     explicit App(std::wstring settingsPath = SettingsConfigPath(), std::wstring startupKey = StartupRunKey,
                  AppServices services = {})
         : settingsPath_(std::move(settingsPath)), language_(LoadLanguage(settingsPath_)),
-          popupSettings_(LoadPopupSettings(settingsPath_)), mode_(LoadConfirmationMode(settingsPath_)),
+          scheme_(LoadColorScheme(settingsPath_)), popupSettings_(LoadPopupSettings(settingsPath_)),
+          mode_(LoadConfirmationMode(settingsPath_)),
           startupKey_(std::move(startupKey)), services_(services) {}
     Language CurrentLanguage() const { return language_; }
+    UINT CurrentScheme() const { return scheme_; }
     void ShowStartupNotification() const {
         const Tick started = GetTickCount64();
         const HRESULT result = services_.startupNotification(Text(language_).startupNotice);
@@ -623,6 +670,17 @@ public:
             return 0;
         }
         case WM_COMMAND:
+            if (LOWORD(wParam) >= FirstSchemeCommand && LOWORD(wParam) <= LastSchemeCommand) {
+                const UINT chosen = LOWORD(wParam) - FirstSchemeCommand;
+                if (chosen == scheme_) return 0;
+                if (SaveColorScheme(settingsPath_, chosen)) {
+                    scheme_ = chosen;
+                    HideToast();
+                } else {
+                    services_.messageBox(window_, Text(language_).schemeSaveError, AppName, MB_OK | MB_ICONERROR);
+                }
+                return 0;
+            }
             if (LOWORD(wParam) == PopupSettingsCommand) {
                 OpenPopupSettings();
                 return 0;
@@ -784,7 +842,7 @@ private:
         services_.notifyIcon(NIM_MODIFY, &icon);
     }
     void TrayMenu(UINT event, WPARAM anchor) {
-        HMENU menu = BuildTrayMenu(language_, paused.load(), CurrentStartup(), mode_);
+        HMENU menu = BuildTrayMenu(language_, paused.load(), CurrentStartup(), mode_, scheme_);
         if (!menu) return;
         NOTIFYICONIDENTIFIER icon{sizeof(icon)};
         icon.hWnd = window_; icon.uID = 1;
@@ -839,7 +897,7 @@ private:
         if (!SetWindowPos(toast_, nullptr, centerX, centerY, 1, 1, SWP_NOZORDER | SWP_NOACTIVATE)) return false;
         const UINT monitorDpi = GetDpiForWindow(toast_);
         const int dpi = static_cast<int>(monitorDpi ? monitorDpi : USER_DEFAULT_SCREEN_DPI);
-        if (!surface_.Render(static_cast<UINT>(dpi), language_, mode_)) return false;
+        if (!surface_.Render(static_cast<UINT>(dpi), language_, ColorSchemes[scheme_])) return false;
         const auto placement = PlaceToast(work, {surface_.width, surface_.height},
             MulDiv(ToastSurface::PanelTop + ToastSurface::PanelHeight, dpi, USER_DEFAULT_SCREEN_DPI),
             MulDiv(settings.bottomGap, dpi, USER_DEFAULT_SCREEN_DPI));
@@ -902,6 +960,7 @@ private:
     bool editingPopupSettings_{};
     std::wstring settingsPath_;
     Language language_;
+    UINT scheme_;
     PopupSettings popupSettings_;
     ConfirmationMode mode_;
     std::wstring startupKey_;
@@ -949,10 +1008,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     Gdiplus::GdiplusStartupInput startup;
     ULONG_PTR graphicsToken{};
     if (Gdiplus::GdiplusStartup(&graphicsToken, &startup, nullptr) != Gdiplus::Ok) return 2;
-    if (args.size() == 3 && (args[1] == L"--render-preview" || args[1] == L"--render-preview-en")) {
-        int result{};
-        { ToastSurface surface; result = surface.Render(144, args[1] == L"--render-preview-en" ?
-            Language::English : Language::Chinese) && surface.TextFits() && surface.SavePng(args[2].c_str()) ? 0 : 3; }
+    if (args.size() >= 2 && (args[1] == L"--render-preview" || args[1] == L"--render-preview-en")) {
+        int result = 3;
+        const auto language = args[1] == L"--render-preview-en" ? Language::English : Language::Chinese;
+        const auto scheme = FindColorScheme(args.size() == 4 ? args[3].c_str() : ColorSchemes[0].key);
+        if ((args.size() == 3 || args.size() == 4) && scheme) {
+            ToastSurface surface;
+            if (surface.Render(144, language, ColorSchemes[*scheme]) && surface.TextFits() &&
+                surface.SavePng(args[2].c_str())) result = 0;
+        }
         Gdiplus::GdiplusShutdown(graphicsToken);
         return result;
     }

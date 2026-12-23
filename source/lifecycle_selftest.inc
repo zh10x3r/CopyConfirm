@@ -190,7 +190,15 @@ int RunLifecycleTests(const wchar_t* reportPath) {
         send(WM_CLIPBOARDUPDATE);
         check("app_can_confirm_a_new_sequence_after_discarding_a_stale_pending_popup", fixture.shown == 3);
 
+        send(WM_COMMAND, FirstSchemeCommand + 2);
+        check("scheme_selection_changes_only_appearance_and_does_not_claim_a_copy",
+            app.CurrentScheme() == 2 && LoadColorScheme(ini) == 2 && fixture.shown == 3 &&
+            LoadPopupSettings(ini) == preferences && LoadLanguage(ini) == Language::Chinese);
         const bool madeReadOnly = SetFileAttributesW(ini.c_str(), FILE_ATTRIBUTE_READONLY) != FALSE;
+        send(WM_COMMAND, FirstSchemeCommand + 1);
+        check("scheme_save_failure_reports_error_and_preserves_active_and_saved_scheme",
+            madeReadOnly && app.CurrentScheme() == 2 && LoadColorScheme(ini) == 2 &&
+            fixture.dialogText == Text(Language::Chinese).schemeSaveError);
         send(WM_COMMAND, EnglishCommand);
         check("language_save_failure_keeps_saved_choice_and_reports_error",
             madeReadOnly && app.CurrentLanguage() == Language::Chinese && LoadLanguage(ini) == Language::Chinese &&
@@ -208,7 +216,7 @@ int RunLifecycleTests(const wchar_t* reportPath) {
         send(WM_COMMAND, StrictModeCommand);
         check("strict_mode_preference_survives_reload_without_changing_other_preferences",
             LoadConfirmationMode(ini) == ConfirmationMode::Strict && LoadLanguage(ini) == Language::English &&
-            LoadPopupSettings(ini) == preferences);
+            LoadPopupSettings(ini) == preferences && LoadColorScheme(ini) == 2);
         send(WM_COMMAND, StrictModeCommand);
         check("strict_mode_can_be_turned_off_and_reloaded_as_metadata",
             LoadConfirmationMode(ini) == ConfirmationMode::Metadata);
