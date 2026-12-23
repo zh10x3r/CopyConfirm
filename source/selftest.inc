@@ -117,18 +117,26 @@ int RunSelfTests(const wchar_t* reportPath) {
     };
     {
         const RECT workArea{0, 0, 1920, 1040}; // 40 pixels at the bottom are reserved for the taskbar.
-        const auto normal = PlaceToast(workArea, {156, 46}, 41, PopupSettings{}.bottomGap);
-        check("default_popup_keeps_original_position", normal && normal->position.x == 882 &&
-            normal->position.y == 967 && normal->size.cy == 46);
-        const auto flush = PlaceToast(workArea, {156, 46}, 41, 0);
+        constexpr SIZE canvas{ToastSurface::CanvasWidth, ToastSurface::CanvasHeight};
+        constexpr int bottom = ToastSurface::PanelTop + ToastSurface::PanelHeight;
+        check("compact_panel_at_100_percent_dpi", ToastSurface::PanelWidth == 94 &&
+            ToastSurface::PanelHeight == 34 && ToastSurface::PanelRadius == 10.0f &&
+            ToastSurface::IconInset == 10 && ToastSurface::IconDiameter == 20);
+        const auto normal = PlaceToast(workArea, canvas, bottom, PopupSettings{}.bottomGap);
+        check("default_popup_is_centered_with_original_bottom_gap", normal &&
+            normal->position.x * 2 + canvas.cx == workArea.right &&
+            normal->position.y + bottom == workArea.bottom - 32 && normal->size.cy == canvas.cy);
+        const auto flush = PlaceToast(workArea, canvas, bottom, 0);
         check("zero_gap_crops_shadow_at_the_work_area_bottom", flush &&
-            flush->position.y + 41 == workArea.bottom && flush->size.cy == 41);
+            flush->position.y + bottom == workArea.bottom && flush->size.cy == bottom);
 
         const RECT secondary{-1600, -480, 0, 380};
-        const auto onSecondary = PlaceToast(secondary, {234, 69}, MulDiv(41, 144, 96), MulDiv(80, 144, 96));
+        const SIZE scaled{MulDiv(canvas.cx, 144, 96), MulDiv(canvas.cy, 144, 96)};
+        const auto onSecondary = PlaceToast(secondary, scaled, MulDiv(bottom, 144, 96), MulDiv(80, 144, 96));
         check("popup_gap_scales_on_a_secondary_monitor", onSecondary &&
-            onSecondary->position.x == -917 && onSecondary->position.y == 198);
-        const auto clamped = PlaceToast({0, 0, 800, 400}, {312, 92}, 82, MulDiv(300, 192, 96));
+            onSecondary->position.x == -877 && onSecondary->position.y == 204);
+        const auto clamped = PlaceToast({0, 0, 800, 400}, {canvas.cx * 2, canvas.cy * 2},
+            bottom * 2, MulDiv(300, 192, 96));
         check("large_gap_does_not_move_popup_above_work_area", clamped && clamped->position.y == 0);
 
         const DWORD shortest = PopupSettings{0, 5}.DurationMs();
@@ -450,6 +458,23 @@ int RunReadOnlyProbeTest(const wchar_t* reportPath) {
         "read_only_noninteractive_clipboard");
 }
 
+// Check the rasterized Classic White popup as well as the unscaled vector bounds.
+// The scan excludes the checkmark, border and shadow.
+int CaptionInkWidth(const ToastSurface& surface, int dpi) {
+    const auto scaled = [dpi](int value) { return MulDiv(value, dpi, USER_DEFAULT_SCREEN_DPI); };
+    int left = surface.width, right = -1;
+    for (int x = scaled(35); x < scaled(95); ++x) {
+        for (int y = scaled(8); y < scaled(32); ++y) {
+            if (GetRValue(GetPixel(surface.Dc(), x, y)) < 160) {
+                left = std::min(left, x);
+                right = x;
+                break;
+            }
+        }
+    }
+    return right < left ? 0 : MulDiv(right - left + 1, USER_DEFAULT_SCREEN_DPI, dpi);
+}
+
 int RunLanguageTests(const wchar_t* reportPath) {
     std::vector<TestCase> tests;
     auto check = [&](const char* name, bool passed, DWORD detail = 0) {
@@ -462,6 +487,8 @@ int RunLanguageTests(const wchar_t* reportPath) {
     check("english_startup_error_uses_copyconfirm_name",
         wcsstr(Text(Language::English).startupError, L"CopyConfirm") != nullptr &&
         wcsstr(Text(Language::English).startupError, L"HaveICopied") == nullptr);
+    check("short_copy_captions_in_both_languages",
+        wcscmp(ChineseLabels.copied, L"已复制") == 0 && wcscmp(EnglishLabels.copied, L"Copied") == 0);
     for (const Language language : {Language::Chinese, Language::English}) {
         HMENU menu = BuildTrayMenu(language, false);
         HMENU submenu = menu ? GetSubMenu(menu, 1) : nullptr;
@@ -480,7 +507,25 @@ int RunLanguageTests(const wchar_t* reportPath) {
         if (menu) GetMenuStringW(menu, PopupSettingsCommand, caption, _countof(caption), MF_BYCOMMAND);
         check(isEnglish ? "english_popup_settings_menu_entry" : "chinese_popup_settings_menu_entry",
             menu && wcscmp(caption, isEnglish ? L"Popup Settings…" : L"提示设置…") == 0);
+        if (menu) GetMenuStringW(menu, 2, caption, _countof(caption), MF_BYPOSITION);
+        check(isEnglish ? "english_color_scheme_heading" : "chinese_color_scheme_heading",
+            menu && wcscmp(caption, isEnglish ? L"Color Scheme" : L"配色方案") == 0);
         if (menu) DestroyMenu(menu);
+        bool valid = SchemeCount == 5;
+        for (UINT chosen = 0; chosen < SchemeCount; ++chosen) {
+            menu = BuildTrayMenu(language, false, {}, ConfirmationMode::Strict, chosen);
+            HMENU schemes = menu ? GetSubMenu(menu, 2) : nullptr;
+            valid = valid && schemes && GetMenuItemCount(schemes) == 5;
+            for (UINT i = 0; valid && i < SchemeCount; ++i) {
+                const UINT command = FirstSchemeCommand + i;
+                valid = GetMenuItemID(schemes, i) == command &&
+                    GetMenuStringW(schemes, command, caption, _countof(caption), MF_BYCOMMAND) &&
+                    wcscmp(caption, ColorSchemes[i].Name(language)) == 0 &&
+                    ((GetMenuState(schemes, command, MF_BYCOMMAND) & MF_CHECKED) != 0) == (i == chosen);
+            }
+            if (menu) DestroyMenu(menu);
+        }
+        check(isEnglish ? "five_english_schemes_with_one_selection" : "five_chinese_schemes_with_one_selection", valid);
     }
     {
         HMENU menu = BuildTrayMenu(Language::English, true);
@@ -489,16 +534,23 @@ int RunLanguageTests(const wchar_t* reportPath) {
         check("paused_english_menu_offers_resume", menu && wcscmp(caption, Text(Language::English).resume) == 0);
         if (menu) DestroyMenu(menu);
     }
-    for (const UINT dpi : {96U, 144U, 192U}) {
+    for (const UINT dpi : {96U, 120U, 144U, 168U, 192U, 240U}) {
         ToastSurface chinese, english;
         const bool chineseRendered = chinese.Render(dpi, Language::Chinese);
         const bool englishRendered = english.Render(dpi, Language::English);
         const std::string suffix = std::to_string(dpi) + "dpi";
-        const std::string chineseCase = "chinese_bold_caption_fits_at_" + suffix;
-        const std::string englishCase = "english_bold_caption_fits_at_" + suffix;
+        const std::string chineseCase = "chinese_misans_medium_caption_fits_at_" + suffix;
+        const std::string englishCase = "english_inter_medium_caption_fits_at_" + suffix;
         const std::string sizeCase = "languages_keep_same_panel_size_at_" + suffix;
+        const std::string compactCase = "compact_canvas_including_shadow_at_" + suffix;
+        check(compactCase.c_str(), chineseRendered && chinese.width == MulDiv(102, dpi, 96) &&
+            chinese.height == MulDiv(42, dpi, 96));
         check(chineseCase.c_str(), chineseRendered && chinese.TextFits());
         check(englishCase.c_str(), englishRendered && english.TextFits());
+        const int zhWidth = chineseRendered ? CaptionInkWidth(chinese, dpi) : 0;
+        const int enWidth = englishRendered ? CaptionInkWidth(english, dpi) : 0;
+        check(("misans_caption_with_tracking_at_" + suffix).c_str(), zhWidth >= 40 && zhWidth <= 44, zhWidth);
+        check(("inter_medium_caption_at_" + suffix).c_str(), enWidth >= 48 && enWidth <= 52, enWidth);
         check(sizeCase.c_str(), chineseRendered && englishRendered &&
             chinese.width == english.width && chinese.height == english.height);
     }
@@ -547,10 +599,21 @@ int RunLanguageTests(const wchar_t* reportPath) {
             switchedBack.CurrentLanguage() == Language::Chinese);
         check("old_language_only_config_uses_default_popup_settings",
             LoadPopupSettings(configPath) == PopupSettings{});
+        check("older_config_uses_original_white_scheme", switchedBack.CurrentScheme() == 0);
+        for (UINT i = 1; i <= SchemeCount; ++i) {
+            const UINT chosen = i % SchemeCount;
+            if (window) SendMessageW(window, WM_COMMAND, FirstSchemeCommand + chosen, 0);
+            const auto name = "scheme_command_applied_and_reloaded_" + std::to_string(chosen);
+            check(name.c_str(), window && app.CurrentScheme() == chosen && App(configPath).CurrentScheme() == chosen);
+        }
+        check("unrecognized_scheme_falls_back_to_classic",
+            WritePrivateProfileStringW(L"General", L"ColorScheme", L"unknown", configPath.c_str()) &&
+            LoadColorScheme(configPath) == 0);
         const PopupSettings customized{0, 37};
-        check("popup_settings_round_trip_and_preserve_saved_language",
-            SavePopupSettings(configPath, customized) && LoadPopupSettings(configPath) == customized &&
-            LoadLanguage(configPath) == Language::Chinese);
+        check("popup_settings_preserve_language_and_scheme",
+            SaveColorScheme(configPath, 1) && SavePopupSettings(configPath, customized) &&
+            LoadPopupSettings(configPath) == customized && LoadLanguage(configPath) == Language::Chinese &&
+            LoadColorScheme(configPath) == 1);
         check("writing_language_preserves_saved_popup_settings",
             SaveLanguage(configPath, Language::English) && LoadPopupSettings(configPath) == customized);
         check("invalid_saved_gap_falls_back_without_losing_valid_duration",

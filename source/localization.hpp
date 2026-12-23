@@ -4,8 +4,9 @@ namespace copyconfirm {
 enum class Language { Chinese, English };
 
 struct Labels {
-    const wchar_t* clipboardUpdated;
-    const wchar_t* clipboardReadable;
+    const wchar_t* copied;
+    const wchar_t* colorScheme;
+    const wchar_t* schemeSaveError;
     const wchar_t* pause;
     const wchar_t* resume;
     const wchar_t* autoStart;
@@ -19,12 +20,11 @@ struct Labels {
     const wchar_t* strictExplanation;
     const wchar_t* modeSaveError;
     const wchar_t* startupNotice;
-    const wchar_t* fontFamily;
-    float fontSize;
 };
 
 inline constexpr Labels ChineseLabels{
-    L"剪贴板已更新", L"剪贴板内容可读", L"暂停提示", L"恢复提示", L"开机自启动", L"退出",
+    L"已复制", L"配色方案", L"无法保存配色方案。请检查程序所在文件夹的写入权限。",
+    L"暂停提示", L"恢复提示", L"开机自启动", L"退出",
     L"复制确认 · 正在运行", L"复制确认 · 未运行",
     L"无法启动复制确认。请关闭已有实例后重试。",
     L"无法更改开机自启动设置。",
@@ -32,12 +32,12 @@ inline constexpr Labels ChineseLabels{
     L"严格验证剪贴板…",
     L"严格模式可能短暂占用剪贴板，且只验证所检查格式的内容能否读取。要启用吗？",
     L"无法保存剪贴板验证模式。请检查程序所在文件夹的写入权限。",
-    L"软件已经开始运行",
-    L"Microsoft YaHei UI", 12.0f
+    L"软件已经开始运行"
 };
 
 inline constexpr Labels EnglishLabels{
-    L"Clipboard updated", L"Clipboard readable", L"Pause notifications", L"Resume notifications", L"Start with Windows", L"Exit",
+    L"Copied", L"Color Scheme", L"Unable to save the color scheme. Check that the app folder is writable.",
+    L"Pause notifications", L"Resume notifications", L"Start with Windows", L"Exit",
     L"CopyConfirm · Running", L"CopyConfirm · Not running",
     L"Unable to start CopyConfirm. Close any existing instance and try again.",
     L"Unable to change the Start with Windows setting.",
@@ -45,8 +45,7 @@ inline constexpr Labels EnglishLabels{
     L"Strict Clipboard Check…",
     L"Strict mode may briefly occupy the clipboard. It checks only whether the data in the inspected format is readable. Enable strict mode?",
     L"Unable to save clipboard mode. Check that the app folder is writable.",
-    L"CopyConfirm is now running",
-    L"Segoe UI", 13.0f
+    L"CopyConfirm is now running"
 };
 
 inline constexpr const Labels& Text(Language language) {

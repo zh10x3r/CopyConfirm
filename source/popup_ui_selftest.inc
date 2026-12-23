@@ -65,7 +65,15 @@ BOOL WINAPI TestShowWindow(HWND window, int command) {
     return ShowWindow(window, command);
 }
 INT_PTR WINAPI TestDialogBox(HINSTANCE instance, LPCWSTR name, HWND owner, DLGPROC callback, LPARAM param) {
-    form = CreateDialogParamW(instance, name, owner, callback, param);
+    // A hidden modeless dialog can activate when Windows assigns its first edit control
+    // focus. Keep only this test host non-activating, just like its hidden owner.
+    static DLGPROC dialogProc;
+    dialogProc = callback;
+    form = CreateDialogParamW(instance, name, owner, [](HWND dialog, UINT message, WPARAM w, LPARAM l) -> INT_PTR {
+        if (message == WM_INITDIALOG)
+            SetWindowLongPtrW(dialog, GWL_EXSTYLE, GetWindowLongPtrW(dialog, GWL_EXSTYLE) | WS_EX_NOACTIVATE);
+        return dialogProc(dialog, message, w, l);
+    }, param);
     if (!form) { Check("native_dialog_resource_can_be_opened", false); return IDCANCEL; }
     Check("native_dialog_remains_hidden_during_test", !IsWindowVisible(form));
     dismissed = 0;
@@ -186,10 +194,12 @@ int RunPopupUiTests(const wchar_t* reportPath) {
         PeekMessageW(&message, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE);
     };
     testApp(Exercise::CancelEnglish, iniPath, true);
-    Check("language_fixture_writes_successfully", SaveLanguage(iniPath, Language::Chinese));
+    Check("chinese_preview_fixture_uses_a_custom_scheme",
+        SaveLanguage(iniPath, Language::Chinese) && SaveColorScheme(iniPath, 3));
     testApp(Exercise::SaveChinese, iniPath, true);
     testApp(Exercise::ReopenChinese, iniPath, false);
     testApp(Exercise::RestoreAndSave, iniPath, false);
+    Check("popup_defaults_preserve_selected_color_scheme", LoadColorScheme(iniPath) == 3);
     testApp(Exercise::Unwritable, iniPath + L"\\cannot-create.ini", false);
     DeleteFileW(iniPath.c_str());
     if (registered) UnregisterClassW(testClass.lpszClassName, appInstance);
